@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "astro-knights-agent"
+version = "0.1.0"
+description = "LLM agent interface, RAG context builder, and evaluation harness for Astro Knights."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "astro-knights-engine @ git+https://github.com/prhineh1/Astro-Knights-Engine.git@main",
+]
+
+[project.optional-dependencies]
+dev = []
+
+[project.urls]
+Repository = "https://github.com/prhineh1/Astro-Knights-Agent"
+
+[tool.setuptools.packages.find]
+include = ["astro_knights_agent*"]
