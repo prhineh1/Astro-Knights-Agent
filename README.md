@@ -28,8 +28,10 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 
 # Or develop against a local sibling ../Astro-Knights-Engine checkout:
+# (install .[dev] first so other dependencies are resolved, then override
+# the engine package in editable mode)
+python -m pip install -e ".[dev]"
 python -m pip install --no-deps -e ../Astro-Knights-Engine
-python -m pip install --no-deps -e ".[dev]"
 ```
 
 Run tests:

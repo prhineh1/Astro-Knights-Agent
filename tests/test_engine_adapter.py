@@ -183,6 +183,32 @@ class TestEngineAdapter(unittest.TestCase):
         self.assertEqual(result.outcome, GameOutcome.IN_PROGRESS)
         self.assertEqual(result.total_steps, 1)
 
+    def test_adapter_respects_auto_advance_forced_false(self) -> None:
+        adapter = EngineAdapter(auto_advance_forced=False)
+        initial = adapter.initial_state(rng_seed=1)
+        legal = adapter.legal_actions(initial)
+
+        self.assertTrue(is_forced_step(initial, legal))
+        self.assertFalse(adapter.is_forced_step(initial, legal))
+
+        adv = adapter.advance(initial)
+        self.assertEqual(adv.state, initial)
+        self.assertEqual(adv.legal_actions, tuple(legal))
+        self.assertEqual(adv.forced_steps, ())
+
+    def test_max_forced_steps_guards(self) -> None:
+        initial = build_initial_mvp_state(rng_seed=1)
+
+        with self.assertRaises(ValueError):
+            advance_forced_steps(initial, max_forced_steps=-1)
+        with self.assertRaises(ValueError):
+            EngineAdapter(max_forced_steps=-1)
+
+        with self.assertRaises(RuntimeError):
+            advance_forced_steps(initial, max_forced_steps=0)
+        with self.assertRaises(RuntimeError):
+            EngineAdapter(max_forced_steps=0).run_game(HeuristicAgent(), seed=1)
+
 
 if __name__ == "__main__":
     unittest.main()

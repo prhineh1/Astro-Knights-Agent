@@ -165,6 +165,8 @@ class EngineAdapter:
 
     def is_forced_step(self, state: GameState, legal_actions: Sequence[Action]) -> bool:
         """Return whether ``state`` should be auto-advanced under this adapter's settings."""
+        if not self.auto_advance_forced:
+            return False
         return is_forced_step(
             state,
             legal_actions,
@@ -218,7 +220,7 @@ class EngineAdapter:
                 stalled = True
                 break
 
-            if self.auto_advance_forced and self.is_forced_step(state, legal):
+            if self.is_forced_step(state, legal):
                 if consecutive_forced >= self.max_forced_steps:
                     raise RuntimeError(
                         f"Exceeded max_forced_steps={self.max_forced_steps} at phase={state.phase.value!r}"
