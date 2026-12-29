@@ -15,3 +15,25 @@ Phase 2 connects an LLM decision-maker to `astro-knights-engine` while keeping a
 5. **Fixed-Seed Evaluation Harness** — Reproducible market-seed benchmark comparing LLM agents against `RandomAgent` and `HeuristicAgent` across win rate, average turns to win/loss, remaining homeworld HP on wins, pre-masking illegal-action rate, and decision latency per turn.
 
 See the repository's GitHub Issues for the full Phase 2 implementation plan and acceptance criteria.
+
+## Development Setup
+
+Python 3.10+ is required.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Default install (pulls astro-knights-engine from GitHub):
+python -m pip install -e ".[dev]"
+
+# Or develop against a local sibling ../Astro-Knights-Engine checkout:
+python -m pip install --no-deps -e ../Astro-Knights-Engine
+python -m pip install --no-deps -e ".[dev]"
+```
+
+Run tests:
+
+```bash
+python -m unittest discover -s tests -v
+```
