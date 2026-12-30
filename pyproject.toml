@@ -9,7 +9,7 @@ description = "LLM agent interface, RAG context builder, and evaluation harness 
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "astro-knights-engine @ git+https://github.com/prhineh1/Astro-Knights-Engine.git@main",
+    "astro-knights-engine @ git+https://github.com/prhineh1/Astro-Knights-Engine.git@ee8056a353e900d634eeac2bdab1332f11817052b74245f0bd2bda97602ab6e2",
 ]
 
 [project.optional-dependencies]

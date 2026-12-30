@@ -559,6 +559,10 @@ class LLMAgent:
     ) -> None:
         if max_retries < 0:
             raise ValueError(f"max_retries must be non-negative, got {max_retries}")
+        if max_discard_cards is not None and max_discard_cards < 1:
+            raise ValueError(
+                f"max_discard_cards must be >= 1 or None, got {max_discard_cards}"
+            )
         if not name or not name.strip():
             raise ValueError("name must be a non-empty string.")
 
