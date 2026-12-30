@@ -39,3 +39,13 @@ Run tests:
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Run fixed-seed evaluation benchmarks:
+
+```bash
+# Compare RandomAgent and HeuristicAgent on the 20-seed dev suite
+python scripts/run_eval.py --agent random,heuristic --seed-set dev --output-dir runs/dev-baselines
+
+# Evaluate an OpenAI-compatible LLM agent against baselines on held-out eval seeds
+python scripts/run_eval.py --agent random,heuristic,llm --model gpt-4o-mini --seed-set eval --output-dir runs/eval-gpt4o-mini
+```

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for fixed-seed Astro Knights agent evaluations.
+
+Examples:
+    # Compare baseline bots on the 20-seed dev suite
+    python scripts/run_eval.py --agent random,heuristic --seed-set dev --output-dir runs/dev-baselines
+
+    # Evaluate an OpenAI-compatible LLM agent against baselines on held-out eval seeds
+    python scripts/run_eval.py --agent random --agent heuristic --agent llm \
+        --model gpt-4o-mini --seed-set eval --output-dir runs/eval-gpt4o-mini
+
+    # Quick smoke run on explicit seeds
+    python scripts/run_eval.py --agent heuristic --seeds 101,102,103 --max-steps 1000
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+import sys
+
+from astro_knights_agent import (
+    SEED_SUITE_VERSION,
+    SEED_SUITES,
+    build_agent_factory,
+    compare_agents,
+    format_comparison_table,
+    resolve_seeds,
+    write_eval_artifacts,
+)
+
+SUPPORTED_AGENTS = ("random", "heuristic", "llm")
+
+
+def _parse_agent_list(raw_agents: Sequence[str] | None) -> list[str]:
+    if not raw_agents:
+        return ["random", "heuristic"]
+    agents: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_agents:
+        for part in entry.split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in SUPPORTED_AGENTS:
+                raise ValueError(
+                    f"Unknown agent {name!r}. Supported: {', '.join(SUPPORTED_AGENTS)}"
+                )
+            if name not in seen:
+                seen.add(name)
+                agents.append(name)
+    if not agents:
+        raise ValueError("At least one agent must be specified.")
+    return agents
+
+
+def _parse_seed_list(raw_seeds: str) -> list[int]:
+    parts = [p.strip() for p in raw_seeds.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("--seeds must contain at least one integer seed.")
+    parsed: list[int] = []
+    for part in parts:
+        try:
+            parsed.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer seed in --seeds: {part!r}") from exc
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run fixed-seed Astro Knights evaluations comparing RandomAgent, "
+            "HeuristicAgent, and LLMAgent."
+        )
+    )
+    parser.add_argument(
+        "--agent",
+        action="append",
+        dest="agents",
+        default=None,
+        help=(
+            "Agent to evaluate (random, heuristic, llm). May be repeated or "
+            "comma-separated (e.g. --agent random,heuristic). Default: random,heuristic."
+        ),
+    )
+    seed_group = parser.add_mutually_exclusive_group()
+    seed_group.add_argument(
+        "--seed-set",
+        choices=sorted(SEED_SUITES),
+        default=None,
+        help=(
+            f"Named fixed seed suite (version {SEED_SUITE_VERSION}). "
+            "Default: dev."
+        ),
+    )
+    seed_group.add_argument(
+        "--seeds",
+        type=str,
+        default=None,
+        help="Comma-separated explicit integer RNG seeds (e.g. 0,1,2,3).",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Model name for --agent llm (overrides ASTRO_KNIGHTS_LLM_MODEL / OPENAI_MODEL).",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help="OpenAI-compatible base URL for --agent llm.",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature for --agent llm.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="HTTP timeout in seconds for --agent llm.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional max_tokens limit for --agent llm.",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=2,
+        help="Maximum corrective retries per decision for --agent llm (default: 2).",
+    )
+    parser.add_argument(
+        "--no-card-context",
+        action="store_true",
+        help="Disable card-text/rules RAG injection for --agent llm (ablation mode).",
+    )
+    parser.add_argument(
+        "--max-discard-cards",
+        type=int,
+        default=None,
+        help="Optional cap on discard-pile entries shown in the prompt.",
+    )
+    parser.add_argument(
+        "--allow-empty-api-key",
+        action="store_true",
+        help="Allow empty API key for local OpenAI-compatible endpoints (e.g. Ollama/vLLM).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Directory to write summary.json, games.jsonl, and turns.jsonl.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=1000,
+        help="Maximum engine steps per game before marking stalled (default: 1000).",
+    )
+    parser.add_argument(
+        "--no-verify-invariants",
+        action="store_true",
+        help="Skip per-step check_state_invariants assertions.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        agent_names = _parse_agent_list(args.agents)
+        explicit_seeds = (
+            _parse_seed_list(args.seeds) if args.seeds is not None else None
+        )
+        seed_set_label, seeds = resolve_seeds(
+            seed_set=args.seed_set,
+            seeds=explicit_seeds,
+        )
+
+        agent_specs = []
+        for agent_name in agent_names:
+            agent_specs.append(
+                build_agent_factory(
+                    agent_name,
+                    model=args.model,
+                    base_url=args.base_url,
+                    temperature=args.temperature,
+                    timeout_s=args.timeout,
+                    max_tokens=args.max_tokens,
+                    max_retries=args.max_retries,
+                    include_card_context=not args.no_card_context,
+                    max_discard_cards=args.max_discard_cards,
+                    allow_empty_api_key=args.allow_empty_api_key,
+                )
+            )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    metadata = {
+        "include_card_context": not args.no_card_context,
+        "max_discard_cards": args.max_discard_cards,
+        "max_retries": args.max_retries,
+        "max_steps": args.max_steps,
+        "verify_invariants": not args.no_verify_invariants,
+    }
+
+    results = compare_agents(
+        agent_specs,
+        seeds,
+        seed_set=seed_set_label,
+        seed_suite_version=SEED_SUITE_VERSION,
+        max_steps=args.max_steps,
+        verify_invariants=not args.no_verify_invariants,
+        metadata=metadata,
+    )
+
+    print(
+        f"Seed set: {seed_set_label} ({SEED_SUITE_VERSION}, {len(seeds)} seeds)"
+    )
+    print(format_comparison_table([r.summary for r in results]))
+
+    if args.output_dir is not None:
+        paths = write_eval_artifacts(results, args.output_dir)
+        print("\nWrote artifacts:")
+        for kind, path in paths.items():
+            print(f"  - {kind}: {path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
