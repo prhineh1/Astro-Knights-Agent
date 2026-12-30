@@ -25,15 +25,25 @@ from astro_knights_engine import (
     BossCardDef,
     BossCardInstance,
     BossCardType,
+    BossPhase,
     CardDef,
     CardInstance,
     GameOutcome,
     GameState,
     MinionInstance,
     PendingOption,
+    TurnOrderCard,
     TurnPhase,
     get_legal_actions,
 )
+
+_MINION_TARGET_OPT_KINDS = frozenset({
+    "deal_damage_target",
+    "deal_divided_one",
+    "deal_damage_minion_target",
+    "defeat_minion",
+    "discard_droid_in_play",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,13 +160,13 @@ def _format_boss_card_names_ordered(
 
 
 def _format_turn_order_labels_ordered(
-    cards: Sequence[object],
+    cards: Sequence[TurnOrderCard],
     *,
     max_items: int | None = None,
 ) -> str:
     if not cards:
         return "(empty)"
-    labels = [c.label for c in cards]  # type: ignore[attr-defined]
+    labels = [c.label for c in cards]
     total = len(labels)
     if max_items is None or total <= max_items:
         return ", ".join(labels)
@@ -181,18 +191,30 @@ def _minion_index(state: GameState) -> dict[str, MinionInstance]:
     return {m.instance_id: m for m in state.boss.minions_in_play}
 
 
+def _minion_activation_status(minion: MinionInstance, state: GameState) -> str:
+    """Return effective per-turn activation status, ignoring stale Boss-turn flags on Player turns."""
+    if state.boss.active_phase == BossPhase.INACTIVE:
+        return "ready"
+    if minion.has_activated_this_turn:
+        return "activated"
+    if minion.entered_play_turn == state.turn_number:
+        return "summoned this turn"
+    return "ready"
+
+
 def _minion_equivalence_key(
     minion: MinionInstance,
-    turn_number: int,
+    state: GameState,
 ) -> tuple[object, ...]:
     """Return a key under which two minions are gameplay-indistinguishable."""
-    return (
+    base: tuple[object, ...] = (
         minion.card_id,
         minion.current_health,
         minion.max_health,
-        minion.has_activated_this_turn,
-        minion.entered_play_turn < turn_number,
     )
+    if state.boss.active_phase != BossPhase.INACTIVE:
+        return (*base, _minion_activation_status(minion, state))
+    return base
 
 
 # ---------------------------------------------------------------------------
@@ -217,9 +239,16 @@ def _pending_option_equivalence_key(
     if pending_kind == "mag_field_place_weapon":
         return None
 
-    # Never prune Level 3 Droid reveal picks: leaving different pairs/positions
-    # on top of the Droid deck changes future draws/reordering options.
-    if pending_kind == "level_3_pick_droid":
+    # Level 3 Droid reveal picks: two revealed copies with the same card_id
+    # place an identical Droid into play and leave the same remaining multiset
+    # of card_ids to be explicitly ordered (or the same single card on top).
+    if opt.kind == "lvl3_pick_droid":
+        pick_id = data.get("pick_id")
+        if isinstance(pick_id, str):
+            side_map = {c.instance_id: c for c in state.boss.side_deck}
+            card = side_map.get(pick_id)
+            if card is not None:
+                return ("lvl3_pick_droid", pending_kind, card.card_id)
         return None
 
     # Only collapse reorder options when both cards share the exact same card_id.
@@ -238,13 +267,7 @@ def _pending_option_equivalence_key(
         return None
 
     # Minion / Droid targeting options.
-    if opt.kind in (
-        "deal_damage_target",
-        "deal_divided_one",
-        "deal_damage_minion_target",
-        "defeat_minion",
-        "discard_droid_in_play",
-    ):
+    if opt.kind in _MINION_TARGET_OPT_KINDS:
         if data.get("target") == "boss":
             return ("pending_boss_target", pending_kind, opt.kind, bool(data.get("peacekeeper", False)))
         inst_id = data.get("instance_id")
@@ -255,7 +278,7 @@ def _pending_option_equivalence_key(
                 pending_kind,
                 opt.kind,
                 bool(data.get("peacekeeper", False)),
-                _minion_equivalence_key(m, state.turn_number),
+                _minion_equivalence_key(m, state),
             )
         return None
 
@@ -278,8 +301,9 @@ def _pending_option_equivalence_key(
         return None
 
     # Exact duplicate fallback for options without instance-level positional data.
+    # Engine dispatch (_apply_pending_option) inspects only (option.kind, option.data).
     if not any(k in data for k in ("instance_id", "pick_id", "first_id", "second_id")):
-        return ("pending_exact", pending_kind, opt.kind, opt.label, opt.data)
+        return ("pending_exact", pending_kind, opt.kind, opt.data)
     return None
 
 
@@ -322,14 +346,15 @@ def _enrich_action_label(
     action: Action,
     pending_options: dict[str, PendingOption],
     zone_index: dict[str, tuple[str, int, CardInstance]],
+    minions: dict[str, MinionInstance],
     group_size: int,
 ) -> str:
     label = action.label
-    # Annotate discard-pile position so identical card names remain distinguishable
-    # under the no-shuffle rule (position 1 = bottom = next drawn on deck flip).
-    if state.pending_resolution is not None:
-        opt = pending_options.get(action.action_id)
-        if opt is not None and opt.kind in ("destroy_discard_card", "return_weapon_to_hand"):
+    opt = pending_options.get(action.action_id) if state.pending_resolution is not None else None
+    if opt is not None:
+        # Annotate discard-pile position so identical card names remain distinguishable
+        # under the no-shuffle rule (position 1 = bottom = next drawn on deck flip).
+        if opt.kind in ("destroy_discard_card", "return_weapon_to_hand"):
             inst_id = opt.data_dict().get("instance_id")
             if isinstance(inst_id, str) and inst_id in zone_index:
                 zone_name, idx, _card = zone_index[inst_id]
@@ -338,17 +363,18 @@ def _enrich_action_label(
                     pos = idx + 1
                     pos_note = f"discard pos {pos}/{total}, next drawn" if idx == 0 else f"discard pos {pos}/{total}"
                     label = f"{label} [{pos_note}]"
+        # Annotate minion activation state during Boss turns so unpruned minions
+        # with identical name/HP remain distinguishable.
+        elif opt.kind in _MINION_TARGET_OPT_KINDS and state.boss.active_phase != BossPhase.INACTIVE:
+            inst_id = opt.data_dict().get("instance_id")
+            if isinstance(inst_id, str) and inst_id in minions:
+                act_state = _minion_activation_status(minions[inst_id], state)
+                label = f"{label} [{act_state}]"
 
     if group_size > 1:
-        if action.kind in (
-            "choose_damage_target",
-            "choose_divided_damage",
-            "choose_minion_target",
-            "choose_defeat_minion",
-            "discard_droid_in_play",
-        ):
+        if opt is not None and opt.kind in _MINION_TARGET_OPT_KINDS:
             label = f"{label} ({group_size} identical targets)"
-        elif action.kind in ("boss_reorder", "lvl3_reorder", "reorder_boss_top_two", "level_3_reorder_droids"):
+        elif opt is not None and opt.kind in ("boss_reorder", "lvl3_reorder"):
             label = f"{label} (identical cards)"
         else:
             label = f"{label} ({group_size} identical copies)"
@@ -403,7 +429,7 @@ def prune_legal_actions(
         ordered_group = sorted(group, key=lambda a: a.action_id)
         rep = ordered_group[0]
         pruned.extend(ordered_group[1:])
-        label = _enrich_action_label(state, rep, pending_options, zone_index, len(ordered_group))
+        label = _enrich_action_label(state, rep, pending_options, zone_index, minions, len(ordered_group))
         eq_ids = tuple(a.action_id for a in ordered_group)
         kept.append(
             NumberedAction(
@@ -499,12 +525,7 @@ def serialize_board_state(
         minion_strs = []
         for m in boss.minions_in_play:
             kind_tag = "Droid" if m.card_type == BossCardType.MINION_DROID else "Minion"
-            if m.has_activated_this_turn:
-                act_state = "activated"
-            elif m.entered_play_turn == state.turn_number:
-                act_state = "summoned this turn"
-            else:
-                act_state = "ready"
+            act_state = _minion_activation_status(m, state)
             kw = f", [{', '.join(m.keywords)}]" if m.keywords else ""
             minion_strs.append(
                 f"{m.name} ({kind_tag}, {m.current_health}/{m.max_health} HP, {act_state}{kw})"
@@ -605,10 +626,10 @@ def serialize_board_state(
     )
     lines.append(f"Market Row ({len(state.market_row.supply_decks)} supply decks){destroyed_supply}:")
     for deck in state.market_row.supply_decks:
-        oc = "overcharge: yes" if deck.overcharge_enabled else "overcharge: no"
         if deck.is_empty or deck.top_card is None:
-            lines.append(f"  - {deck.deck_id.value}: EMPTY | 0 left | {oc}")
+            lines.append(f"  - {deck.deck_id.value}: EMPTY | 0 left | overcharge: n/a")
             continue
+        oc = "overcharge: yes" if deck.overcharge_enabled else "overcharge: no"
         top = deck.top_card
         brief = _format_card_brief(top, card_defs)
         lines.append(f"  - {deck.deck_id.value}: {brief} | {len(deck.cards)} left | {oc}")

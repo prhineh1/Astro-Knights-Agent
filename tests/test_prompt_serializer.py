@@ -210,7 +210,25 @@ class TestPromptSerializer(unittest.TestCase):
         self.assertIn("Active Level Token (L2, normal)", snapshot)
         self.assertIn(f"Droids: 1/{new_boss.minion_loss_threshold}", snapshot)
         self.assertIn(f"{minion.name} (Droid,", snapshot)
-        self.assertIn("summoned this turn", snapshot)
+        # During BossPhase.INACTIVE (Player turn), per-turn Boss activation flags are ignored.
+        self.assertIn(", ready, [instant])", snapshot)
+        self.assertNotIn("summoned this turn", snapshot)
+
+        # During an active Boss phase, stale/live per-turn states are shown accurately.
+        activated_minion = replace(minion, instance_id=f"{minion.instance_id}_act", has_activated_this_turn=True)
+        boss_active_state = replace(
+            state,
+            phase=TurnPhase.BOSS_DRAW,
+            active_player_id=None,
+            boss=replace(
+                new_boss,
+                active_phase=BossPhase.DRAW,
+                minions_in_play=(minion, activated_minion),
+            ),
+        )
+        boss_snapshot = serialize_board_state(boss_active_state)
+        self.assertIn("summoned this turn", boss_snapshot)
+        self.assertIn("activated", boss_snapshot)
         self.assertIn(f"Homeworld: {state.homeworld.name} | HP: {state.homeworld.health}/{state.homeworld.max_health} | Power: {state.homeworld.power}/{state.homeworld.max_power}", snapshot)
         self.assertIn("Status: EXHAUSTED", snapshot)
         self.assertIn("Energy: 4", snapshot)
@@ -237,7 +255,7 @@ class TestPromptSerializer(unittest.TestCase):
         )
         state = replace(base, market_row=new_market)
         snapshot = serialize_board_state(state)
-        self.assertIn(f"- {target_deck.deck_id.value}: EMPTY | 0 left | overcharge: yes", snapshot)
+        self.assertIn(f"- {target_deck.deck_id.value}: EMPTY | 0 left | overcharge: n/a", snapshot)
 
     def test_pruning_merges_identical_player_draw_copies_and_preserves_distinct_orders(self) -> None:
         base = _advance_to_phase(build_initial_mvp_state(rng_seed=42), TurnPhase.PLAYER_MAIN)
@@ -387,11 +405,110 @@ class TestPromptSerializer(unittest.TestCase):
             return_phase=TurnPhase.PLAYER_MAIN,
             options=opts,
         )
-        state = replace(base, boss=new_boss, pending_resolution=pending)
+        # During BossPhase.INACTIVE (Player turn), stale Boss-turn activation flags
+        # and entered_play_turn are ignored so all identical-HP copies merge.
+        inactive_m0 = replace(m0, has_activated_this_turn=True)
+        inactive_boss = replace(new_boss, active_phase=BossPhase.INACTIVE, minions_in_play=(inactive_m0, m1, m2))
+        inactive_state = replace(base, boss=inactive_boss, pending_resolution=pending)
+        inactive_pruned = prune_legal_actions(inactive_state, get_legal_actions(inactive_state))
+        self.assertEqual(len(inactive_pruned.kept), 2)
+        self.assertEqual(len(inactive_pruned.pruned_actions), 2)
+        self.assertIn("(3 identical targets)", inactive_pruned.kept[1].label)
+
+        # During an active Boss phase, m0 and m1 merge while m2 (entered this turn) stays separate,
+        # and unpruned minion labels include activation state to remain distinguishable.
+        active_boss = replace(new_boss, active_phase=BossPhase.MAIN)
+        state = replace(base, phase=TurnPhase.BOSS_MAIN, active_player_id=None, boss=active_boss, pending_resolution=pending)
         pruned = prune_legal_actions(state, get_legal_actions(state))
 
         # Boss + merged (m0, m1) + distinct m2 (entered this turn) = 3 choices.
         self.assertEqual(len(pruned.kept), 3)
+        self.assertEqual(len(pruned.pruned_actions), 1)
+        minion_labels = [item.label for item in pruned.kept[1:]]
+        self.assertIn(f"Target {m0.name} (2/2 HP) [ready] (2 identical targets)", minion_labels)
+        self.assertIn(f"Target {m2.name} (2/2 HP) [summoned this turn]", minion_labels)
+
+    def test_pruning_ignores_label_for_identical_pending_options(self) -> None:
+        base = _advance_to_phase(build_initial_mvp_state(rng_seed=1), TurnPhase.PLAYER_MAIN)
+        # Mirrors or_nova_cloud when len(player.equipped_weapons) == 2.
+        same_pending = PendingResolution(
+            decision_id="nova_same",
+            set_id=base.core_set_id,
+            source_id="nova_cloud",
+            prompt="Nova Cloud: choose one option.",
+            kind="choose_or",
+            return_phase=TurnPhase.PLAYER_MAIN,
+            options=(
+                PendingOption(
+                    option_id="nova_cloud:flat",
+                    label="Gain 2 energy",
+                    kind="gain_energy_opt",
+                    data=(("amount", 2),),
+                ),
+                PendingOption(
+                    option_id="nova_cloud:weapons",
+                    label="Gain 2 energy (1 per equipped Weapon)",
+                    kind="gain_energy_opt",
+                    data=(("amount", 2),),
+                ),
+            ),
+        )
+        same_state = replace(base, pending_resolution=same_pending)
+        same_pruned = prune_legal_actions(same_state, get_legal_actions(same_state))
+        self.assertEqual(len(same_pruned.kept), 1)
+        self.assertEqual(len(same_pruned.pruned_actions), 1)
+        self.assertEqual(same_pruned.kept[0].action.action_id, "nova_cloud:flat")
+
+        diff_pending = replace(
+            same_pending,
+            decision_id="nova_diff",
+            options=(
+                same_pending.options[0],
+                PendingOption(
+                    option_id="nova_cloud:weapons",
+                    label="Gain 3 energy (1 per equipped Weapon)",
+                    kind="gain_energy_opt",
+                    data=(("amount", 3),),
+                ),
+            ),
+        )
+        diff_state = replace(base, pending_resolution=diff_pending)
+        diff_pruned = prune_legal_actions(diff_state, get_legal_actions(diff_state))
+        self.assertEqual(len(diff_pruned.kept), 2)
+        self.assertEqual(len(diff_pruned.pruned_actions), 0)
+
+    def test_pruning_lvl3_pick_droid_merges_same_card_id(self) -> None:
+        base = _advance_to_phase(build_initial_mvp_state(rng_seed=1), TurnPhase.PLAYER_MAIN)
+        side = base.boss.side_deck
+        same_pair = [c for c in side if c.card_id == "combat_droid_004"][:2]
+        diff_other = next(c for c in side if c.card_id != "combat_droid_004")
+        revealed = (same_pair[0], same_pair[1], diff_other)
+        revealed_ids = ",".join(c.instance_id for c in revealed)
+        boss = replace(
+            base.boss,
+            active_phase=BossPhase.DRAW,
+            side_deck=revealed + tuple(c for c in side if c.instance_id not in {r.instance_id for r in revealed}),
+        )
+        pending = PendingResolution(
+            decision_id="lvl3_pick_test",
+            set_id=base.core_set_id,
+            source_id="level_3",
+            prompt="Level 3: choose 1 revealed Droid to place into play.",
+            kind="level_3_pick_droid",
+            return_phase=TurnPhase.BOSS_DRAW,
+            options=tuple(
+                PendingOption(
+                    option_id=f"lvl3_pick:{c.instance_id}",
+                    label=f"Place {c.card_id} ({c.instance_id}) into play",
+                    kind="lvl3_pick_droid",
+                    data=(("pick_id", c.instance_id), ("revealed_ids", revealed_ids)),
+                )
+                for c in revealed
+            ),
+        )
+        state = replace(base, phase=TurnPhase.BOSS_DRAW, active_player_id=None, boss=boss, pending_resolution=pending)
+        pruned = prune_legal_actions(state, get_legal_actions(state))
+        self.assertEqual(len(pruned.kept), 2)
         self.assertEqual(len(pruned.pruned_actions), 1)
 
     def test_pruning_reorder_keeps_distinct_and_merges_identical(self) -> None:
