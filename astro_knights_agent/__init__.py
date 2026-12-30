@@ -50,6 +50,7 @@ from .llm_agent import (
     validate_decision_response,
 )
 from .llm_client import (
+    SUPPORTED_RESPONSE_FORMATS,
     LLMCallRecord,
     LLMClient,
     LLMClientError,
@@ -82,6 +83,7 @@ __all__ = [
     "FORCED_SINGLE_ACTION_PHASES",
     "SEED_SUITES",
     "SEED_SUITE_VERSION",
+    "SUPPORTED_RESPONSE_FORMATS",
     "AbilityTextEntry",
     "AdvanceResult",
     "BossCardTextEntry",

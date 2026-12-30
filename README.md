@@ -64,9 +64,13 @@ python scripts/run_eval.py --agent llm --base-url http://localhost:11434/v1 \
 | `--seeds` | comma-separated `int` | — | Explicit integer RNG seeds (e.g. `0,1,2,3`). Reports seed set label as `custom`. Mutually exclusive with `--seed-set`. |
 | `--model` | `str` | env / required for `llm` | Model name for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_MODEL` and `OPENAI_MODEL`. |
 | `--base-url` | `str` | env / `https://api.openai.com/v1` | OpenAI-compatible base URL for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_BASE_URL` and `OPENAI_BASE_URL`. |
-| `--temperature` | `float` (`>= 0`) | env / `0.0` | Sampling temperature for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_TEMPERATURE`. |
+| `--temperature` | `float` (`>= 0`) | env / `0.0` | Sampling temperature for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_TEMPERATURE`. Mutually exclusive with `--omit-temperature`. |
+| `--omit-temperature` | flag | `False` | Omit the `temperature` field from the request payload (for cloud reasoning models that reject `temperature`). Mutually exclusive with `--temperature`. |
 | `--timeout` | `float` (`> 0`) | env / `60.0` | HTTP request timeout in seconds for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_TIMEOUT`. |
 | `--max-tokens` | `int` (`> 0`) | env / unset | Optional `max_tokens` limit for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_MAX_TOKENS`. |
+| `--response-format` | `json_schema`, `json_object`, `none` | env / `json_schema` | Structured output mode for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT`. |
+| `--extra-body` | JSON object `str` | env / unset | Extra request payload fields for `--agent llm` (e.g. `{"reasoning_effort": "medium"}`). Overrides `ASTRO_KNIGHTS_LLM_EXTRA_BODY`. |
+| `--strip-markdown-fences` | flag | `False` | Opt-in recovery: accept valid JSON wrapped in a markdown `json` fence without retrying, while still recording strict pre-masking telemetry. |
 | `--max-retries` | `int` (`>= 0`) | `2` | Maximum corrective retries per decision for `--agent llm` before falling back to a safe legal action. |
 | `--no-card-context` | flag | `False` | Disable verbatim card-text and rules RAG injection for `--agent llm` (ablation mode). |
 | `--max-discard-cards` | `int` (`>= 1`) | unset | Optional cap on discard-pile entries included in the serialized prompt. |
@@ -84,11 +88,50 @@ Used by `--agent llm` in `scripts/run_eval.py` (via `build_agent_factory()`) and
 | `ASTRO_KNIGHTS_LLM_API_KEY` | `OPENAI_API_KEY` | `str` / required\* | Bearer API key sent in `Authorization: Bearer ...`. There is no CLI flag for setting an API key. |
 | `ASTRO_KNIGHTS_LLM_BASE_URL` | `OPENAI_BASE_URL` | `str` / `https://api.openai.com/v1` | Base URL for the OpenAI-compatible endpoint. Requests are sent to `{base_url}/chat/completions`. |
 | `ASTRO_KNIGHTS_LLM_MODEL` | `OPENAI_MODEL` | `str` / required† | Model identifier sent in the request payload. |
-| `ASTRO_KNIGHTS_LLM_TEMPERATURE` | — | `float` / `0.0` | Sampling temperature (must be finite and `>= 0`). |
+| `ASTRO_KNIGHTS_LLM_TEMPERATURE` | — | `float` or `"none"` / `0.0` | Sampling temperature (must be finite and `>= 0`). Set to `"none"` to omit `temperature` from the request payload. |
 | `ASTRO_KNIGHTS_LLM_TIMEOUT` | — | `float` / `60.0` | HTTP request timeout in seconds (must be finite and `> 0`). |
 | `ASTRO_KNIGHTS_LLM_MAX_TOKENS` | — | `int` / unset | Optional `max_tokens` limit (must be `> 0` when set); omitted from the payload if unset. |
+| `ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT` | — | `json_schema`, `json_object`, `none` / `json_schema` | Structured output mode sent in `response_format` (`none` omits the field). |
+| `ASTRO_KNIGHTS_LLM_EXTRA_BODY` | — | JSON object `str` / unset | Extra provider-specific JSON object merged into the request payload (e.g. `reasoning_effort`, `max_completion_tokens`, `top_p`, `presence_penalty`, `chat_template_kwargs`). |
 
 \* Required unless `--allow-empty-api-key` (CLI) or `allow_empty_api_key=True` (`OpenAICompatibleLLMClient.from_env()`) is set.  
 † Required unless `--model` (CLI) or `model` / `default_model` (Python API) is provided.
 
 Precedence order: explicit CLI flags (or constructor/`build_agent_factory` arguments) > `ASTRO_KNIGHTS_LLM_*` > `OPENAI_*` > built-in defaults. Empty strings fall through to the next source.
+
+## Reasoning / Thinking Models
+
+`OpenAICompatibleLLMClient`, `LLMAgent`, and the evaluation harness support both local (`llama-server` / vLLM) and hosted reasoning models:
+
+- **Telemetry:** `message.reasoning_content` (falling back to `message.reasoning`) and `finish_reason` are captured on `LLMResponse`, `DecisionAttempt`, `DecisionTrace`, and `turns.jsonl`. `usage.completion_tokens_details.reasoning_tokens` is parsed into `TokenUsage` and aggregated in `TelemetrySummary.total_reasoning_tokens`.
+- **Truncation handling:** When a reasoning model hits the token limit (`finish_reason="length"`) with `content: null`/missing/empty, it is logged as a model truncation (`initial_truncated=True`, `truncated_count`) instead of a transport `client_error`, included in `pre_masking_illegal_rate`, and retried with feedback to keep reasoning concise.
+- **Payload options:**
+  - `--omit-temperature` (or `ASTRO_KNIGHTS_LLM_TEMPERATURE=none`) omits `temperature` for cloud reasoning models that reject it.
+  - `--response-format {json_schema,json_object,none}` (or `ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT`) relaxes strict schema enforcement when thinking mode conflicts with `json_schema`.
+  - `--extra-body '<json>'` (or `ASTRO_KNIGHTS_LLM_EXTRA_BODY`) merges provider-specific fields such as `reasoning_effort`, `max_completion_tokens`, `top_p`, `presence_penalty`, or `chat_template_kwargs` into the request body.
+  - `--strip-markdown-fences` opts into accepting valid JSON wrapped in a markdown code fence without spending a retry, while keeping strict pre-masking telemetry (`pre_masking_legal=False`, `json_parse_ok=False`, `fence_recovered=True`).
+
+### Recommended Settings
+
+- **Local `llama-server` / vLLM thinking models** (e.g., Qwen3.5/Qwen4/Gemma-4 thinking/DeepSeek-R1):
+  - Launch `llama-server` with `--reasoning-format auto` or `--reasoning-format deepseek` (not `none`) so thinking traces are returned in `message.reasoning_content` rather than mixed into `message.content`.
+  - Raise `--timeout` (e.g., `180`–`300`) and `--max-tokens` (or pass a server-side `--reasoning-budget`) to avoid mid-thought truncations.
+  - Use a non-zero `--temperature` (e.g., `0.6`) and optional sampling hints via `--extra-body` (e.g., `top_p`, `presence_penalty`, `chat_template_kwargs`).
+  - If thinking mode bypasses `json_schema` grammar enforcement, try `--response-format none` (or `json_object`) and `--strip-markdown-fences`.
+  - Start with `--seed-set smoke` (5 seeds) before running `dev` or `eval`.
+
+```bash
+# Local llama-server thinking model smoke run
+python scripts/run_eval.py --agent llm \
+  --base-url http://localhost:8080/v1 --model qwen3-thinking --allow-empty-api-key \
+  --temperature 0.6 --timeout 240 --max-tokens 4096 \
+  --response-format none --strip-markdown-fences \
+  --extra-body '{"top_p": 0.95, "chat_template_kwargs": {"enable_thinking": true}}' \
+  --seed-set smoke --output-dir runs/smoke-qwen3-thinking
+
+# Hosted reasoning API smoke run
+python scripts/run_eval.py --agent llm --model o3-mini \
+  --omit-temperature --timeout 180 --response-format json_schema \
+  --extra-body '{"reasoning_effort": "medium", "max_completion_tokens": 4096}' \
+  --seed-set smoke --output-dir runs/smoke-o3-mini
+```

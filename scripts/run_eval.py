@@ -22,6 +22,7 @@ import sys
 from astro_knights_agent import (
     SEED_SUITE_VERSION,
     SEED_SUITES,
+    SUPPORTED_RESPONSE_FORMATS,
     build_agent_factory,
     compare_agents,
     format_comparison_table,
@@ -29,6 +30,7 @@ from astro_knights_agent import (
     resolve_seeds,
     write_eval_artifacts,
 )
+from astro_knights_agent.llm_client import parse_extra_body_json
 
 SUPPORTED_AGENTS = ("random", "heuristic", "llm")
 
@@ -113,11 +115,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="OpenAI-compatible base URL for --agent llm.",
     )
-    parser.add_argument(
+    temp_group = parser.add_mutually_exclusive_group()
+    temp_group.add_argument(
         "--temperature",
         type=float,
         default=None,
         help="Sampling temperature for --agent llm.",
+    )
+    temp_group.add_argument(
+        "--omit-temperature",
+        action="store_true",
+        help=(
+            "Omit the temperature field from the request payload "
+            "(for cloud reasoning models that reject temperature)."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -130,6 +141,33 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional max_tokens limit for --agent llm.",
+    )
+    parser.add_argument(
+        "--response-format",
+        choices=SUPPORTED_RESPONSE_FORMATS,
+        default=None,
+        help=(
+            "Structured output mode for --agent llm "
+            "(default: json_schema; overrides ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT)."
+        ),
+    )
+    parser.add_argument(
+        "--extra-body",
+        type=str,
+        default=None,
+        help=(
+            "JSON object of extra request payload fields for --agent llm "
+            "(e.g. '{\"reasoning_effort\": \"medium\", \"chat_template_kwargs\": "
+            "{\"enable_thinking\": true}}'). Overrides ASTRO_KNIGHTS_LLM_EXTRA_BODY."
+        ),
+    )
+    parser.add_argument(
+        "--strip-markdown-fences",
+        action="store_true",
+        help=(
+            "Opt-in recovery: accept valid JSON wrapped in a markdown code fence "
+            "without retrying, while still recording strict pre-masking telemetry."
+        ),
     )
     parser.add_argument(
         "--max-retries",
@@ -219,6 +257,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             seeds=explicit_seeds,
         )
 
+        parsed_extra_body = parse_extra_body_json(args.extra_body)
+
         agent_specs = []
         for agent_name in agent_names:
             agent_specs.append(
@@ -227,11 +267,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     model=args.model,
                     base_url=args.base_url,
                     temperature=args.temperature,
+                    omit_temperature=args.omit_temperature,
                     timeout_s=args.timeout,
                     max_tokens=args.max_tokens,
+                    response_format=args.response_format,
+                    extra_body=parsed_extra_body,
                     max_retries=args.max_retries,
                     include_card_context=not args.no_card_context,
                     max_discard_cards=args.max_discard_cards,
+                    strip_markdown_fences=args.strip_markdown_fences,
                     allow_empty_api_key=args.allow_empty_api_key,
                 )
             )
@@ -245,6 +289,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_retries": args.max_retries,
         "max_steps": args.max_steps,
         "verify_invariants": not args.no_verify_invariants,
+        "omit_temperature": args.omit_temperature,
+        "response_format": args.response_format,
+        "extra_body": parsed_extra_body,
+        "strip_markdown_fences": args.strip_markdown_fences,
     }
 
     results = compare_agents(

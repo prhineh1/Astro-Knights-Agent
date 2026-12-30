@@ -43,7 +43,15 @@ from astro_knights_engine import (
 
 from .engine_adapter import EngineAdapter
 from .llm_agent import DecisionTrace, LLMAgent, TelemetrySummary, summarize_traces
-from .llm_client import LLMClient, OpenAICompatibleLLMClient, TokenUsage
+from .llm_client import (
+    LLMClient,
+    OpenAICompatibleLLMClient,
+    TokenUsage,
+    aggregate_token_usages,
+    parse_extra_body_json,
+    parse_temperature_env,
+    token_usage_to_dict,
+)
 from .seeds import SEED_SUITE_VERSION
 
 AgentFactory = Callable[[int], Agent]
@@ -61,15 +69,6 @@ def _percentile(sorted_values: Sequence[float], q: float) -> float:
     frac = rank - low
     return sorted_values[low] + frac * (sorted_values[high] - sorted_values[low])
 
-
-def _token_usage_to_dict(usage: TokenUsage | None) -> dict[str, int | None] | None:
-    if usage is None:
-        return None
-    return {
-        "prompt_tokens": usage.prompt_tokens,
-        "completion_tokens": usage.completion_tokens,
-        "total_tokens": usage.total_tokens,
-    }
 
 
 def _droid_count(state: GameState) -> int:
@@ -217,6 +216,10 @@ class TurnTraceRecord:
     initial_latency_ms: float | None
     token_usage: TokenUsage | None
     outcome: str
+    reasoning_content: str | None = None
+    finish_reason: str | None = None
+    initial_truncated: bool = False
+    fence_recovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -231,6 +234,7 @@ class TurnTraceRecord:
             "state_summary": self.state_summary,
             "raw_output": self.raw_output,
             "reasoning": self.reasoning,
+            "reasoning_content": self.reasoning_content,
             "chosen_action_id": self.chosen_action_id,
             "chosen_action_label": self.chosen_action_label,
             "chosen_action_number": self.chosen_action_number,
@@ -239,11 +243,14 @@ class TurnTraceRecord:
             "pre_masking_legal": self.pre_masking_legal,
             "initial_error": self.initial_error,
             "initial_client_error": self.initial_client_error,
+            "initial_truncated": self.initial_truncated,
+            "fence_recovered": self.fence_recovered,
+            "finish_reason": self.finish_reason,
             "retry_count": self.retry_count,
             "used_fallback": self.used_fallback,
             "latency_ms": self.latency_ms,
             "initial_latency_ms": self.initial_latency_ms,
-            "token_usage": _token_usage_to_dict(self.token_usage),
+            "token_usage": token_usage_to_dict(self.token_usage),
             "outcome": self.outcome,
         }
 
@@ -285,6 +292,7 @@ class GameEvalRecord:
     retry_recovered_count: int
     fallback_count: int
     token_usage: TokenUsage | None = None
+    truncated_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -315,12 +323,13 @@ class GameEvalRecord:
             "json_parse_error_count": self.json_parse_error_count,
             "schema_invalid_count": self.schema_invalid_count,
             "illegal_action_id_count": self.illegal_action_id_count,
+            "truncated_count": self.truncated_count,
             "client_error_count": self.client_error_count,
             "retried_decisions": self.retried_decisions,
             "total_retries": self.total_retries,
             "retry_recovered_count": self.retry_recovered_count,
             "fallback_count": self.fallback_count,
-            "token_usage": _token_usage_to_dict(self.token_usage),
+            "token_usage": token_usage_to_dict(self.token_usage),
         }
 
 
@@ -420,35 +429,6 @@ class EvalRunResult:
     games: tuple[GameEvalRecord, ...]
     turns: tuple[TurnTraceRecord, ...]
 
-
-def _aggregate_token_usages(usages: Sequence[TokenUsage | None]) -> TokenUsage | None:
-    prompt_sum = 0
-    completion_sum = 0
-    total_sum = 0
-    saw_prompt = False
-    saw_completion = False
-    saw_total = False
-
-    for usage in usages:
-        if usage is None:
-            continue
-        if usage.prompt_tokens is not None:
-            prompt_sum += usage.prompt_tokens
-            saw_prompt = True
-        if usage.completion_tokens is not None:
-            completion_sum += usage.completion_tokens
-            saw_completion = True
-        if usage.total_tokens is not None:
-            total_sum += usage.total_tokens
-            saw_total = True
-
-    if not (saw_prompt or saw_completion or saw_total):
-        return None
-    return TokenUsage(
-        prompt_tokens=prompt_sum if saw_prompt else None,
-        completion_tokens=completion_sum if saw_completion else None,
-        total_tokens=total_sum if saw_total else None,
-    )
 
 
 def summarize_eval_results(
@@ -561,6 +541,7 @@ def summarize_eval_results(
             json_err_sum = sum(g.json_parse_error_count for g in games)
             schema_err_sum = sum(g.schema_invalid_count for g in games)
             illegal_id_sum = sum(g.illegal_action_id_count for g in games)
+            truncated_sum = sum(g.truncated_count for g in games)
             client_error_count = sum(g.client_error_count for g in games)
             retried_sum = sum(g.retried_decisions for g in games)
             total_retries = sum(g.total_retries for g in games)
@@ -569,7 +550,7 @@ def summarize_eval_results(
             total_decisions = legal_sum + illegal_sum + client_error_count
             model_decisions = legal_sum + illegal_sum
             total_lat = sum(g.decision_latency_ms_total for g in games)
-            agg_usage = _aggregate_token_usages([g.token_usage for g in games])
+            agg_usage = aggregate_token_usages([g.token_usage for g in games])
 
             pre_masking_illegal_rate = (
                 illegal_sum / model_decisions if model_decisions > 0 else 0.0
@@ -612,6 +593,12 @@ def summarize_eval_results(
                 total_tokens=(
                     agg_usage.total_tokens
                     if agg_usage is not None and agg_usage.total_tokens is not None
+                    else 0
+                ),
+                truncated_count=truncated_sum,
+                total_reasoning_tokens=(
+                    agg_usage.reasoning_tokens
+                    if agg_usage is not None and agg_usage.reasoning_tokens is not None
                     else 0
                 ),
             )
@@ -822,6 +809,18 @@ def _run_single_game(
                         llm_trace.initial_latency_ms if llm_trace is not None else None
                     ),
                     "token_usage": llm_trace.token_usage if llm_trace is not None else None,
+                    "reasoning_content": (
+                        llm_trace.reasoning_content if llm_trace is not None else None
+                    ),
+                    "finish_reason": (
+                        llm_trace.finish_reason if llm_trace is not None else None
+                    ),
+                    "initial_truncated": (
+                        llm_trace.initial_truncated if llm_trace is not None else False
+                    ),
+                    "fence_recovered": (
+                        llm_trace.fence_recovered if llm_trace is not None else False
+                    ),
                 }
             )
 
@@ -864,7 +863,7 @@ def _run_single_game(
 
     llm_summary = summarize_traces(game_llm_traces) if game_llm_traces else None
     retried_decisions = sum(1 for t in game_llm_traces if t.retry_count > 0)
-    token_usage = _aggregate_token_usages([t.token_usage for t in game_llm_traces])
+    token_usage = aggregate_token_usages([t.token_usage for t in game_llm_traces])
 
     won = (
         not stalled
@@ -921,6 +920,7 @@ def _run_single_game(
         ),
         fallback_count=llm_summary.fallback_count if llm_summary is not None else 0,
         token_usage=token_usage,
+        truncated_count=llm_summary.truncated_count if llm_summary is not None else 0,
     )
     return game_record, turn_records, game_llm_traces
 
@@ -1016,10 +1016,16 @@ def _build_openai_client(
     base_url: str | None = None,
     api_key: str | None = None,
     temperature: float | None = None,
+    omit_temperature: bool = False,
     timeout_s: float | None = None,
     max_tokens: int | None = None,
+    response_format: str | None = None,
+    extra_body: dict[str, Any] | None = None,
     allow_empty_api_key: bool = False,
 ) -> OpenAICompatibleLLMClient:
+    if omit_temperature and temperature is not None:
+        raise ValueError("Cannot specify both temperature and omit_temperature.")
+
     resolved_api_key = (
         api_key
         if api_key is not None
@@ -1047,10 +1053,15 @@ def _build_openai_client(
             "Missing model name. Pass --model or set ASTRO_KNIGHTS_LLM_MODEL / OPENAI_MODEL."
         )
 
-    raw_temp = (os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE") or "").strip()
-    resolved_temp = (
-        temperature if temperature is not None else (float(raw_temp) if raw_temp else 0.0)
-    )
+    if omit_temperature:
+        resolved_temp: float | None = None
+    elif temperature is not None:
+        resolved_temp = temperature
+    else:
+        resolved_temp = parse_temperature_env(
+            os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE"),
+            default=0.0,
+        )
 
     raw_timeout = (os.getenv("ASTRO_KNIGHTS_LLM_TIMEOUT") or "").strip()
     resolved_timeout = (
@@ -1064,6 +1075,19 @@ def _build_openai_client(
         else (int(raw_max_tokens) if raw_max_tokens else None)
     )
 
+    raw_response_format = (os.getenv("ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT") or "").strip()
+    resolved_response_format = (
+        response_format
+        if response_format is not None
+        else (raw_response_format if raw_response_format else "json_schema")
+    )
+
+    resolved_extra_body = (
+        extra_body
+        if extra_body is not None
+        else parse_extra_body_json(os.getenv("ASTRO_KNIGHTS_LLM_EXTRA_BODY"))
+    )
+
     return OpenAICompatibleLLMClient(
         model=resolved_model,
         api_key=resolved_api_key,
@@ -1071,6 +1095,8 @@ def _build_openai_client(
         temperature=resolved_temp,
         timeout_s=resolved_timeout,
         max_tokens=resolved_max_tokens,
+        response_format=resolved_response_format,
+        extra_body=resolved_extra_body,
     )
 
 
@@ -1081,11 +1107,15 @@ def build_agent_factory(
     base_url: str | None = None,
     api_key: str | None = None,
     temperature: float | None = None,
+    omit_temperature: bool = False,
     timeout_s: float | None = None,
     max_tokens: int | None = None,
+    response_format: str | None = None,
+    extra_body: dict[str, Any] | None = None,
     max_retries: int = 2,
     include_card_context: bool = True,
     max_discard_cards: int | None = None,
+    strip_markdown_fences: bool = False,
     allow_empty_api_key: bool = False,
     client: LLMClient | None = None,
 ) -> tuple[str, AgentFactory, str | None]:
@@ -1110,8 +1140,11 @@ def build_agent_factory(
                 base_url=base_url,
                 api_key=api_key,
                 temperature=temperature,
+                omit_temperature=omit_temperature,
                 timeout_s=timeout_s,
                 max_tokens=max_tokens,
+                response_format=response_format,
+                extra_body=extra_body,
                 allow_empty_api_key=allow_empty_api_key,
             )
         )
@@ -1126,6 +1159,7 @@ def build_agent_factory(
                 max_retries=max_retries,
                 include_card_context=include_card_context,
                 max_discard_cards=max_discard_cards,
+                strip_markdown_fences=strip_markdown_fences,
             )
 
         return display_name, _make_llm, model_label

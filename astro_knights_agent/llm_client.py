@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import copy
 from dataclasses import dataclass
 from http.client import HTTPException
 import json
@@ -24,6 +25,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 _MAX_ERROR_BODY_BYTES = 4096
+
+SUPPORTED_RESPONSE_FORMATS: tuple[str, ...] = ("json_schema", "json_object", "none")
 
 
 class LLMClientError(RuntimeError):
@@ -37,6 +40,7 @@ class TokenUsage:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +51,8 @@ class LLMResponse:
     latency_ms: float
     token_usage: TokenUsage | None = None
     model: str | None = None
+    finish_reason: str | None = None
+    reasoning_content: str | None = None
 
 
 ScriptedOutput = (
@@ -168,6 +174,85 @@ def _optional_int(value: Any) -> int | None:
     return None
 
 
+def token_usage_to_dict(usage: TokenUsage | None) -> dict[str, int | None] | None:
+    """Convert an optional ``TokenUsage`` record to a JSON-serializable dict."""
+    if usage is None:
+        return None
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "reasoning_tokens": usage.reasoning_tokens,
+    }
+
+
+def aggregate_token_usages(usages: Sequence[TokenUsage | None]) -> TokenUsage | None:
+    """Sum token-usage counters across multiple responses, preserving ``None`` when absent."""
+    prompt_sum = 0
+    completion_sum = 0
+    total_sum = 0
+    reasoning_sum = 0
+    saw_prompt = False
+    saw_completion = False
+    saw_total = False
+    saw_reasoning = False
+
+    for usage in usages:
+        if usage is None:
+            continue
+        if usage.prompt_tokens is not None:
+            prompt_sum += usage.prompt_tokens
+            saw_prompt = True
+        if usage.completion_tokens is not None:
+            completion_sum += usage.completion_tokens
+            saw_completion = True
+        if usage.total_tokens is not None:
+            total_sum += usage.total_tokens
+            saw_total = True
+        if usage.reasoning_tokens is not None:
+            reasoning_sum += usage.reasoning_tokens
+            saw_reasoning = True
+
+    if not (saw_prompt or saw_completion or saw_total or saw_reasoning):
+        return None
+    return TokenUsage(
+        prompt_tokens=prompt_sum if saw_prompt else None,
+        completion_tokens=completion_sum if saw_completion else None,
+        total_tokens=total_sum if saw_total else None,
+        reasoning_tokens=reasoning_sum if saw_reasoning else None,
+    )
+
+
+def parse_temperature_env(
+    raw_value: str | None,
+    *,
+    default: float | None = 0.0,
+) -> float | None:
+    """Parse ``ASTRO_KNIGHTS_LLM_TEMPERATURE`` supporting ``"none"`` to omit temperature."""
+    text = (raw_value or "").strip()
+    if not text:
+        return default
+    if text.lower() == "none":
+        return None
+    return float(text)
+
+
+def parse_extra_body_json(raw_value: str | None) -> dict[str, Any] | None:
+    """Parse ``ASTRO_KNIGHTS_LLM_EXTRA_BODY`` or ``--extra-body`` as a JSON object."""
+    text = (raw_value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"extra_body must be valid JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"extra_body must be a JSON object, got {type(parsed).__name__}."
+        )
+    return parsed
+
+
 def _parse_token_usage(payload: dict[str, Any]) -> TokenUsage | None:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
@@ -175,16 +260,37 @@ def _parse_token_usage(payload: dict[str, Any]) -> TokenUsage | None:
     prompt_tokens = _optional_int(usage.get("prompt_tokens"))
     completion_tokens = _optional_int(usage.get("completion_tokens"))
     total_tokens = _optional_int(usage.get("total_tokens"))
-    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
+    reasoning_tokens: int | None = None
+    completion_details = usage.get("completion_tokens_details")
+    if isinstance(completion_details, dict):
+        reasoning_tokens = _optional_int(completion_details.get("reasoning_tokens"))
+    if (
+        prompt_tokens is None
+        and completion_tokens is None
+        and total_tokens is None
+        and reasoning_tokens is None
+    ):
         return None
     return TokenUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 
-def _extract_raw_content(payload: dict[str, Any]) -> str:
+def _extract_reasoning_content(message: dict[str, Any]) -> str | None:
+    for key in ("reasoning_content", "reasoning"):
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _extract_response_content(
+    payload: dict[str, Any],
+) -> tuple[str, str | None, str | None]:
+    """Extract ``(raw_text, finish_reason, reasoning_content)`` from a response payload."""
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         raise LLMClientError("LLM API response missing non-empty 'choices' list.")
@@ -194,15 +300,31 @@ def _extract_raw_content(payload: dict[str, Any]) -> str:
     message = first.get("message")
     if not isinstance(message, dict):
         raise LLMClientError("LLM API response 'choices[0].message' must be an object.")
+
+    raw_finish_reason = first.get("finish_reason")
+    finish_reason = (
+        raw_finish_reason
+        if isinstance(raw_finish_reason, str) and raw_finish_reason
+        else None
+    )
+    reasoning_content = _extract_reasoning_content(message)
+
     content = message.get("content")
     if isinstance(content, str):
-        return content
+        return content, finish_reason, reasoning_content
+
+    # Reasoning models hitting max_tokens mid-thought commonly return
+    # message.content: null (or omitted) with finish_reason="length".
+    # Surface that as an empty raw_text with finish_reason preserved so
+    # LLMAgent classifies it as a model truncation rather than a transport error.
+    if content is None and finish_reason == "length":
+        return "", finish_reason, reasoning_content
+
     details: list[str] = []
     refusal = message.get("refusal")
     if isinstance(refusal, str) and refusal:
         details.append(f"refusal={refusal!r}")
-    finish_reason = first.get("finish_reason")
-    if isinstance(finish_reason, str) and finish_reason:
+    if finish_reason is not None:
         details.append(f"finish_reason={finish_reason!r}")
     suffix = f" ({'; '.join(details)})" if details else ""
     raise LLMClientError(
@@ -211,12 +333,12 @@ def _extract_raw_content(payload: dict[str, Any]) -> str:
 
 
 class OpenAICompatibleLLMClient:
-    """OpenAI-compatible Chat Completions client using strict JSON Schema output.
+    """OpenAI-compatible Chat Completions client with configurable structured output.
 
     Implemented with the Python standard library so no extra third-party SDK
     dependency is required. Works with OpenAI and any OpenAI-compatible endpoint
-    supporting ``response_format={"type": "json_schema", ...}`` (for example,
-    vLLM, Ollama, LiteLLM, OpenRouter, or Gemini's OpenAI-compatible endpoint).
+    supporting Chat Completions (for example, llama-server, vLLM, Ollama,
+    LiteLLM, OpenRouter, or Gemini's OpenAI-compatible endpoint).
     """
 
     def __init__(
@@ -225,10 +347,12 @@ class OpenAICompatibleLLMClient:
         model: str,
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
-        temperature: float = 0.0,
+        temperature: float | None = 0.0,
         timeout_s: float = 60.0,
         max_tokens: int | None = None,
         strict_schema: bool = True,
+        response_format: str = "json_schema",
+        extra_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         urlopen_fn: Callable[..., Any] = urlopen,
     ) -> None:
@@ -236,9 +360,9 @@ class OpenAICompatibleLLMClient:
             raise ValueError("model must be a non-empty string.")
         if not base_url or not base_url.strip():
             raise ValueError("base_url must be a non-empty string.")
-        if not math.isfinite(temperature) or temperature < 0:
+        if temperature is not None and (not math.isfinite(temperature) or temperature < 0):
             raise ValueError(
-                f"temperature must be finite and non-negative, got {temperature}"
+                f"temperature must be finite and non-negative or None, got {temperature}"
             )
         if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError(
@@ -246,14 +370,26 @@ class OpenAICompatibleLLMClient:
             )
         if max_tokens is not None and max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive or None, got {max_tokens}")
+        normalized_format = response_format.strip().lower()
+        if normalized_format not in SUPPORTED_RESPONSE_FORMATS:
+            raise ValueError(
+                f"response_format must be one of {', '.join(SUPPORTED_RESPONSE_FORMATS)}, "
+                f"got {response_format!r}"
+            )
+        if extra_body is not None and not isinstance(extra_body, dict):
+            raise ValueError(
+                f"extra_body must be a dict or None, got {type(extra_body).__name__}."
+            )
 
         self.model = model.strip()
         self.api_key = api_key
         self.base_url = base_url.strip().rstrip("/")
-        self.temperature = float(temperature)
+        self.temperature = float(temperature) if temperature is not None else None
         self.timeout_s = float(timeout_s)
         self.max_tokens = max_tokens
         self.strict_schema = strict_schema
+        self.response_format = normalized_format
+        self.extra_body = copy.deepcopy(extra_body) if extra_body is not None else {}
         self.extra_headers = dict(extra_headers) if extra_headers is not None else {}
         self._urlopen = urlopen_fn
 
@@ -263,8 +399,10 @@ class OpenAICompatibleLLMClient:
         *,
         default_base_url: str = "https://api.openai.com/v1",
         default_model: str | None = None,
-        default_temperature: float = 0.0,
+        default_temperature: float | None = 0.0,
         default_timeout_s: float = 60.0,
+        default_response_format: str = "json_schema",
+        default_extra_body: dict[str, Any] | None = None,
         allow_empty_api_key: bool = False,
         urlopen_fn: Callable[..., Any] = urlopen,
     ) -> OpenAICompatibleLLMClient:
@@ -274,9 +412,11 @@ class OpenAICompatibleLLMClient:
         - ``ASTRO_KNIGHTS_LLM_API_KEY`` or ``OPENAI_API_KEY``
         - ``ASTRO_KNIGHTS_LLM_BASE_URL`` or ``OPENAI_BASE_URL``
         - ``ASTRO_KNIGHTS_LLM_MODEL`` or ``OPENAI_MODEL``
-        - ``ASTRO_KNIGHTS_LLM_TEMPERATURE`` (optional float)
+        - ``ASTRO_KNIGHTS_LLM_TEMPERATURE`` (optional float, or ``"none"`` to omit)
         - ``ASTRO_KNIGHTS_LLM_TIMEOUT`` (optional float, seconds)
         - ``ASTRO_KNIGHTS_LLM_MAX_TOKENS`` (optional int)
+        - ``ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT`` (``json_schema``, ``json_object``, or ``none``)
+        - ``ASTRO_KNIGHTS_LLM_EXTRA_BODY`` (optional JSON object merged into request payload)
         """
         api_key = os.getenv("ASTRO_KNIGHTS_LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
         if not api_key and not allow_empty_api_key:
@@ -299,14 +439,24 @@ class OpenAICompatibleLLMClient:
                 "Missing model name. Set ASTRO_KNIGHTS_LLM_MODEL or OPENAI_MODEL."
             )
 
-        raw_temp = (os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE") or "").strip()
-        temperature = float(raw_temp) if raw_temp else default_temperature
+        temperature = parse_temperature_env(
+            os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE"),
+            default=default_temperature,
+        )
 
         raw_timeout = (os.getenv("ASTRO_KNIGHTS_LLM_TIMEOUT") or "").strip()
         timeout_s = float(raw_timeout) if raw_timeout else default_timeout_s
 
         raw_max_tokens = (os.getenv("ASTRO_KNIGHTS_LLM_MAX_TOKENS") or "").strip()
         max_tokens = int(raw_max_tokens) if raw_max_tokens else None
+
+        raw_response_format = (os.getenv("ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT") or "").strip()
+        response_format = (
+            raw_response_format if raw_response_format else default_response_format
+        )
+
+        env_extra_body = parse_extra_body_json(os.getenv("ASTRO_KNIGHTS_LLM_EXTRA_BODY"))
+        extra_body = env_extra_body if env_extra_body is not None else default_extra_body
 
         return cls(
             model=model,
@@ -315,6 +465,8 @@ class OpenAICompatibleLLMClient:
             temperature=temperature,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
+            response_format=response_format,
+            extra_body=extra_body,
             urlopen_fn=urlopen_fn,
         )
 
@@ -335,18 +487,24 @@ class OpenAICompatibleLLMClient:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature,
-            "response_format": {
+        }
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if self.response_format == "json_schema":
+            body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": schema_name,
                     "strict": self.strict_schema,
                     "schema": response_schema,
                 },
-            },
-        }
+            }
+        elif self.response_format == "json_object":
+            body["response_format"] = {"type": "json_object"}
         if self.max_tokens is not None:
             body["max_tokens"] = self.max_tokens
+        if self.extra_body:
+            body.update(copy.deepcopy(self.extra_body))
         return body
 
     def generate(
@@ -405,7 +563,7 @@ class OpenAICompatibleLLMClient:
         if not isinstance(parsed, dict):
             raise LLMClientError("LLM API response envelope must be a JSON object.")
 
-        raw_text = _extract_raw_content(parsed)
+        raw_text, finish_reason, reasoning_content = _extract_response_content(parsed)
         usage = _parse_token_usage(parsed)
         response_model = parsed.get("model")
         model_name = response_model if isinstance(response_model, str) else self.model
@@ -415,4 +573,6 @@ class OpenAICompatibleLLMClient:
             latency_ms=latency_ms,
             token_usage=usage,
             model=model_name,
+            finish_reason=finish_reason,
+            reasoning_content=reasoning_content,
         )
