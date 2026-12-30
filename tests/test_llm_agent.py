@@ -436,6 +436,224 @@ class TestLLMClients(unittest.TestCase):
                     OpenAICompatibleLLMClient(model="m", api_key="k", timeout_s=bad_timeout)
         with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="m", api_key="k", max_tokens=0)
+        with self.assertRaises(ValueError):
+            OpenAICompatibleLLMClient(model="m", api_key="k", response_format="xml")
+        with self.assertRaises(ValueError):
+            OpenAICompatibleLLMClient(model="m", api_key="k", response_format=None)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            OpenAICompatibleLLMClient(model="m", api_key="k", extra_body=["not-a-dict"])  # type: ignore[arg-type]
+        for bad_extra in (
+            {1: "non-string-key"},
+            {"top_p": float("nan")},
+            {"presence_penalty": float("inf")},
+            {"bad_obj": object()},
+            {"bad_set": {1, 2}},
+            {"messages": []},
+            {"stream": True},
+            {"model": "other-model"},
+        ):
+            with self.subTest(extra_body=bad_extra):
+                with self.assertRaises(ValueError):
+                    OpenAICompatibleLLMClient(model="m", api_key="k", extra_body=bad_extra)  # type: ignore[arg-type]
+
+    def test_openai_compatible_client_reasoning_fields_and_truncation(self) -> None:
+        schema = build_decision_schema([1, 2])
+
+        # 1. reasoning_content + completion_tokens_details.reasoning_tokens + finish_reason.
+        payload_with_reasoning_content = {
+            "model": "qwen3-thinking",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": '{"action_id": 2, "reasoning": "final pick"}',
+                        "reasoning_content": "Let me analyze the boss HP first.",
+                        "reasoning": "fallback should be ignored when reasoning_content is present",
+                    },
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 60,
+                "total_tokens": 160,
+                "completion_tokens_details": {"reasoning_tokens": 45},
+            },
+        }
+        client = OpenAICompatibleLLMClient(
+            model="qwen3-thinking",
+            api_key="",
+            urlopen_fn=lambda _req, timeout=None: _FakeHTTPResponse(
+                json.dumps(payload_with_reasoning_content).encode("utf-8")
+            ),
+        )
+        resp = client.generate("p", response_schema=schema)
+        self.assertEqual(resp.finish_reason, "stop")
+        self.assertEqual(resp.reasoning_content, "Let me analyze the boss HP first.")
+        self.assertEqual(
+            resp.token_usage,
+            TokenUsage(
+                prompt_tokens=100,
+                completion_tokens=60,
+                total_tokens=160,
+                reasoning_tokens=45,
+            ),
+        )
+
+        # 2. Fallback to message.reasoning when reasoning_content is absent/empty,
+        #    and token usage containing only reasoning_tokens.
+        payload_reasoning_fallback = {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": '{"action_id": 1, "reasoning": "done"}',
+                        "reasoning_content": "",
+                        "reasoning": "fallback thought trace",
+                    },
+                }
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 12}},
+        }
+        fallback_client = OpenAICompatibleLLMClient(
+            model="r1",
+            api_key="k",
+            urlopen_fn=lambda _req, timeout=None: _FakeHTTPResponse(
+                json.dumps(payload_reasoning_fallback).encode("utf-8")
+            ),
+        )
+        fb_resp = fallback_client.generate("p", response_schema=schema)
+        self.assertEqual(fb_resp.reasoning_content, "fallback thought trace")
+        self.assertEqual(fb_resp.token_usage, TokenUsage(reasoning_tokens=12))
+
+        # 3. finish_reason="length" with content=null or missing returns empty raw_text
+        #    and preserves reasoning_content / reasoning_tokens instead of raising.
+        for message_obj in (
+            {"content": None, "reasoning_content": "Ran out of budget mid-thought."},
+            {"reasoning": "Missing content key while thinking."},
+        ):
+            with self.subTest(message=message_obj):
+                trunc_payload = {
+                    "choices": [{"finish_reason": "length", "message": message_obj}],
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 512,
+                        "total_tokens": 562,
+                        "completion_tokens_details": {"reasoning_tokens": 512},
+                    },
+                }
+                trunc_client = OpenAICompatibleLLMClient(
+                    model="thinking-model",
+                    api_key="k",
+                    urlopen_fn=lambda _req, timeout=None, d=trunc_payload: _FakeHTTPResponse(
+                        json.dumps(d).encode("utf-8")
+                    ),
+                )
+                trunc_resp = trunc_client.generate("p", response_schema=schema)
+                self.assertEqual(trunc_resp.raw_text, "")
+                self.assertEqual(trunc_resp.finish_reason, "length")
+                self.assertIsNotNone(trunc_resp.reasoning_content)
+                assert trunc_resp.token_usage is not None
+                self.assertEqual(trunc_resp.token_usage.reasoning_tokens, 512)
+
+        # 4. finish_reason="length" with partial content preserves raw_text verbatim.
+        partial_payload = {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {"content": '{"action_id": 1, "reas'},
+                }
+            ]
+        }
+        partial_client = OpenAICompatibleLLMClient(
+            model="thinking-model",
+            api_key="k",
+            urlopen_fn=lambda _req, timeout=None: _FakeHTTPResponse(
+                json.dumps(partial_payload).encode("utf-8")
+            ),
+        )
+        partial_resp = partial_client.generate("p", response_schema=schema)
+        self.assertEqual(partial_resp.raw_text, '{"action_id": 1, "reas')
+        self.assertEqual(partial_resp.finish_reason, "length")
+
+    def test_openai_compatible_client_payload_config_and_env(self) -> None:
+        schema = build_decision_schema([1, 2])
+        extra = {
+            "reasoning_effort": "medium",
+            "max_completion_tokens": 4096,
+            "top_p": 0.95,
+            "presence_penalty": 1.5,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+        client = OpenAICompatibleLLMClient(
+            model="o3-mini",
+            api_key="k",
+            temperature=None,
+            response_format="none",
+            extra_body=extra,
+        )
+        # Mutating caller dict must not affect the client.
+        extra["chat_template_kwargs"]["enable_thinking"] = False  # type: ignore[index]
+
+        body = client.build_request_body("prompt", response_schema=schema)
+        self.assertNotIn("temperature", body)
+        self.assertNotIn("response_format", body)
+        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertEqual(body["max_completion_tokens"], 4096)
+        self.assertEqual(body["top_p"], 0.95)
+        self.assertEqual(body["presence_penalty"], 1.5)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+
+        # json_object mode omits schema wrapper.
+        obj_client = OpenAICompatibleLLMClient(
+            model="local-think",
+            api_key="",
+            temperature=0.6,
+            response_format="json_object",
+        )
+        obj_body = obj_client.build_request_body("prompt", response_schema=schema)
+        self.assertEqual(obj_body["temperature"], 0.6)
+        self.assertEqual(obj_body["response_format"], {"type": "json_object"})
+
+        # from_env parses temperature=none, response_format, and extra_body.
+        with patch.dict(
+            os.environ,
+            {
+                "ASTRO_KNIGHTS_LLM_API_KEY": "k",
+                "ASTRO_KNIGHTS_LLM_MODEL": "o3-mini",
+                "ASTRO_KNIGHTS_LLM_TEMPERATURE": "none",
+                "ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT": "json_object",
+                "ASTRO_KNIGHTS_LLM_EXTRA_BODY": '{"reasoning_effort": "high"}',
+            },
+            clear=True,
+        ):
+            env_client = OpenAICompatibleLLMClient.from_env()
+            self.assertIsNone(env_client.temperature)
+            self.assertEqual(env_client.response_format, "json_object")
+            self.assertEqual(env_client.extra_body, {"reasoning_effort": "high"})
+
+        # Invalid ASTRO_KNIGHTS_LLM_EXTRA_BODY fails loudly (including NaN/Infinity and reserved keys).
+        for bad_json in (
+            "not-json",
+            "[1, 2]",
+            '"str"',
+            '{"top_p": NaN}',
+            '{"top_p": Infinity}',
+            '{"stream": true}',
+            '{"messages": []}',
+            '{"model": "override"}',
+        ):
+            with self.subTest(extra_body=bad_json):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "ASTRO_KNIGHTS_LLM_API_KEY": "k",
+                        "ASTRO_KNIGHTS_LLM_MODEL": "m",
+                        "ASTRO_KNIGHTS_LLM_EXTRA_BODY": bad_json,
+                    },
+                    clear=True,
+                ):
+                    with self.assertRaises(ValueError):
+                        OpenAICompatibleLLMClient.from_env()
 
 
 class TestLLMAgent(unittest.TestCase):
@@ -768,6 +986,206 @@ class TestLLMAgent(unittest.TestCase):
         agent = LLMAgent(client)
         with self.assertRaises(ValueError):
             agent.select_action(state, [])
+
+    def test_truncation_telemetry_and_retry_feedback(self) -> None:
+        state = _advance_to_player_main(seed=19)
+        legal = get_legal_actions(state)
+        prompt = serialize_decision_prompt(state, legal)
+
+        # Decision 1: truncated with empty content -> retried with truncation feedback -> succeeds.
+        # Decision 2: truncated with partial content -> retried with truncation feedback -> succeeds.
+        # Decision 3: finish_reason="length" with complete valid legal JSON counts as legal and not truncated.
+        # Decision 4: finish_reason="length" with complete-but-illegal JSON is classified as illegal_action
+        #             (not truncated) and retried with the legality error feedback.
+        # Decision 5: finish_reason="length" with complete-but-schema-invalid JSON is classified as
+        #             schema_invalid (not truncated) and retried with the schema error feedback.
+        illegal_num = len(prompt.actions) + 5
+        client = MockLLMClient(
+            [
+                LLMResponse(
+                    raw_text="",
+                    latency_ms=100.0,
+                    token_usage=TokenUsage(50, 200, 250, reasoning_tokens=200),
+                    finish_reason="length",
+                    reasoning_content="Deep initial thought truncated",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "concise recovery"}',
+                    latency_ms=40.0,
+                    token_usage=TokenUsage(70, 50, 120, reasoning_tokens=30),
+                    finish_reason="stop",
+                    reasoning_content="Quick thought",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "partial',
+                    latency_ms=80.0,
+                    token_usage=TokenUsage(60, 150, 210, reasoning_tokens=120),
+                    finish_reason="length",
+                    reasoning_content="Partial output thought",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "second recovery"}',
+                    latency_ms=30.0,
+                    token_usage=TokenUsage(80, 40, 120, reasoning_tokens=20),
+                    finish_reason="stop",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "complete despite length"}',
+                    latency_ms=25.0,
+                    token_usage=TokenUsage(40, 30, 70, reasoning_tokens=10),
+                    finish_reason="length",
+                    reasoning_content="Finished just in time",
+                ),
+                LLMResponse(
+                    raw_text=json.dumps({"action_id": illegal_num, "reasoning": "oob at length"}),
+                    latency_ms=20.0,
+                    finish_reason="length",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "fixed illegal"}',
+                    latency_ms=15.0,
+                    finish_reason="stop",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1}',
+                    latency_ms=18.0,
+                    finish_reason="length",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "fixed schema"}',
+                    latency_ms=14.0,
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        agent = LLMAgent(client, max_retries=1)
+        for _ in range(5):
+            chosen = agent.select_action(state, legal)
+            self.assertEqual(chosen, prompt.action_id_for_number(1))
+
+        # Retry feedback prompts concise reasoning on truncation.
+        self.assertIn("truncated at the token limit", client.calls[1].prompt)
+        self.assertIn("Keep your reasoning concise", client.calls[1].prompt)
+        self.assertIn("truncated at the token limit", client.calls[3].prompt)
+        # Retry feedback preserves actual illegal_action / schema_invalid errors
+        # when JSON completed right on finish_reason="length".
+        self.assertNotIn("truncated at the token limit", client.calls[6].prompt)
+        self.assertIn("illegal_action:", client.calls[6].prompt)
+        self.assertNotIn("truncated at the token limit", client.calls[8].prompt)
+        self.assertIn("schema_invalid:", client.calls[8].prompt)
+
+        t0 = agent.traces[0]
+        self.assertTrue(t0.initial_truncated)
+        self.assertFalse(t0.initial_client_error)
+        self.assertFalse(t0.pre_masking_legal)
+        self.assertEqual(t0.finish_reason, "length")
+        self.assertEqual(t0.reasoning_content, "Deep initial thought truncated")
+        self.assertEqual(t0.retry_count, 1)
+        self.assertFalse(t0.used_fallback)
+        assert t0.token_usage is not None
+        self.assertEqual(t0.token_usage.reasoning_tokens, 230)
+        self.assertEqual(t0.attempts[1].reasoning_content, "Quick thought")
+        self.assertEqual(t0.attempts[1].finish_reason, "stop")
+        dumped = json.loads(json.dumps(t0.to_dict()))
+        self.assertEqual(dumped["reasoning_content"], "Deep initial thought truncated")
+        self.assertEqual(dumped["finish_reason"], "length")
+        self.assertTrue(dumped["initial_truncated"])
+        self.assertEqual(dumped["token_usage"]["reasoning_tokens"], 230)
+
+        t2 = agent.traces[2]
+        self.assertTrue(t2.pre_masking_legal)
+        self.assertFalse(t2.initial_truncated)
+        self.assertEqual(t2.finish_reason, "length")
+
+        t3 = agent.traces[3]
+        self.assertTrue(t3.json_parse_ok)
+        self.assertTrue(t3.schema_valid)
+        self.assertFalse(t3.pre_masking_legal)
+        self.assertFalse(t3.initial_truncated)
+        self.assertEqual(t3.finish_reason, "length")
+
+        t4 = agent.traces[4]
+        self.assertTrue(t4.json_parse_ok)
+        self.assertFalse(t4.schema_valid)
+        self.assertFalse(t4.pre_masking_legal)
+        self.assertFalse(t4.initial_truncated)
+        self.assertEqual(t4.finish_reason, "length")
+
+        summary = agent.telemetry_summary()
+        self.assertEqual(summary.total_decisions, 5)
+        self.assertEqual(summary.pre_masking_legal_count, 1)
+        self.assertEqual(summary.pre_masking_illegal_count, 4)
+        self.assertEqual(summary.truncated_count, 2)
+        self.assertEqual(summary.json_parse_error_count, 0)
+        self.assertEqual(summary.schema_invalid_count, 1)
+        self.assertEqual(summary.illegal_action_id_count, 1)
+        self.assertEqual(summary.client_error_count, 0)
+        self.assertEqual(summary.retry_recovered_count, 4)
+        self.assertEqual(summary.total_reasoning_tokens, 380)
+        self.assertAlmostEqual(summary.pre_masking_illegal_rate, 4 / 5)
+
+    def test_strip_markdown_fences_opt_in_preserves_strict_telemetry(self) -> None:
+        state = _advance_to_player_main(seed=23)
+        legal = get_legal_actions(state)
+        prompt = serialize_decision_prompt(state, legal)
+        fenced = '```json\n{"action_id": 1, "reasoning": "wrapped in fence"}\n```'
+
+        # Strict validator remains unchanged.
+        strict_val = validate_decision_response(fenced, list(prompt.number_to_action_id))
+        self.assertFalse(strict_val.json_parse_ok)
+        self.assertFalse(strict_val.is_legal)
+
+        # Default (strip_markdown_fences=False) retries on fenced JSON.
+        default_client = MockLLMClient(
+            [fenced, '{"action_id": 1, "reasoning": "unwrapped"}']
+        )
+        default_agent = LLMAgent(default_client, max_retries=1)
+        default_agent.select_action(state, legal)
+        self.assertEqual(len(default_client.calls), 2)
+        self.assertEqual(default_agent.traces[0].retry_count, 1)
+        self.assertFalse(default_agent.traces[0].fence_recovered)
+
+        # Opt-in (strip_markdown_fences=True) accepts without retrying while
+        # still logging raw strict pre-masking telemetry as illegal/invalid_json.
+        optin_client = MockLLMClient(
+            [
+                LLMResponse(
+                    raw_text=fenced,
+                    latency_ms=15.0,
+                    reasoning_content="Thought before fenced output",
+                )
+            ]
+        )
+        optin_agent = LLMAgent(optin_client, max_retries=1, strip_markdown_fences=True)
+        chosen = optin_agent.select_action(state, legal)
+        self.assertEqual(chosen, prompt.action_id_for_number(1))
+        self.assertEqual(len(optin_client.calls), 1)
+        trace = optin_agent.traces[0]
+        self.assertEqual(trace.raw_output, fenced)
+        self.assertFalse(trace.json_parse_ok)
+        self.assertFalse(trace.schema_valid)
+        self.assertFalse(trace.pre_masking_legal)
+        self.assertTrue(trace.fence_recovered)
+        self.assertEqual(trace.retry_count, 0)
+        self.assertFalse(trace.used_fallback)
+        self.assertEqual(trace.reasoning, "wrapped in fence")
+        self.assertEqual(trace.reasoning_content, "Thought before fenced output")
+
+        summary = optin_agent.telemetry_summary()
+        self.assertEqual(summary.pre_masking_illegal_count, 1)
+        self.assertEqual(summary.json_parse_error_count, 1)
+        self.assertEqual(summary.fence_recovered_count, 1)
+        self.assertEqual(summary.retry_recovered_count, 0)
+        self.assertEqual(summary.fallback_count, 0)
+
+        # Non-JSON fenced blocks are not stripped.
+        py_fenced = '```python\n{"action_id": 1, "reasoning": "wrong lang"}\n```'
+        py_client = MockLLMClient([py_fenced])
+        py_agent = LLMAgent(py_client, max_retries=0, strip_markdown_fences=True)
+        py_agent.select_action(state, legal)
+        self.assertFalse(py_agent.traces[0].fence_recovered)
+        self.assertTrue(py_agent.traces[0].used_fallback)
+        self.assertEqual(py_agent.telemetry_summary().fence_recovered_count, 0)
 
 
 if __name__ == "__main__":

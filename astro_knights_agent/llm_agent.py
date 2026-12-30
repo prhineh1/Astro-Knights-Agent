@@ -19,13 +19,25 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
+import re
 import time
 from typing import Any
 
 from astro_knights_engine import Action, GameState
 
-from .llm_client import LLMClient, LLMClientError, TokenUsage
+from .llm_client import (
+    LLMClient,
+    LLMClientError,
+    TokenUsage,
+    aggregate_token_usages,
+    token_usage_to_dict,
+)
 from .prompt_serializer import DecisionPrompt, serialize_decision_prompt
+
+_MARKDOWN_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?[ \t]*(?:\r?\n)?(.*?)(?:\r?\n)?[ \t]*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
 
 DECISION_SCHEMA_NAME = "astro_knights_decision"
 
@@ -248,6 +260,15 @@ def validate_decision_response(
     )
 
 
+def _strip_markdown_code_fence(raw_text: str) -> str | None:
+    """Extract content inside a single outer `````json`` / ````` markdown fence."""
+    match = _MARKDOWN_JSON_FENCE_RE.match(raw_text)
+    if match is None:
+        return None
+    inner = match.group(1)
+    return inner if inner != raw_text else None
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionAttempt:
     """Telemetry for a single raw LLM call (initial attempt or retry)."""
@@ -263,15 +284,12 @@ class DecisionAttempt:
     latency_ms: float
     token_usage: TokenUsage | None = None
     client_error: bool = False
+    finish_reason: str | None = None
+    reasoning_content: str | None = None
+    truncated: bool = False
+    fence_recovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        usage_dict: dict[str, int | None] | None = None
-        if self.token_usage is not None:
-            usage_dict = {
-                "prompt_tokens": self.token_usage.prompt_tokens,
-                "completion_tokens": self.token_usage.completion_tokens,
-                "total_tokens": self.token_usage.total_tokens,
-            }
         return {
             "attempt_index": self.attempt_index,
             "raw_output": self.raw_output,
@@ -282,8 +300,12 @@ class DecisionAttempt:
             "reasoning": self.reasoning,
             "error": self.error,
             "latency_ms": self.latency_ms,
-            "token_usage": usage_dict,
+            "token_usage": token_usage_to_dict(self.token_usage),
             "client_error": self.client_error,
+            "finish_reason": self.finish_reason,
+            "reasoning_content": self.reasoning_content,
+            "truncated": self.truncated,
+            "fence_recovered": self.fence_recovered,
         }
 
 
@@ -292,7 +314,8 @@ class DecisionTrace:
     """Structured trace record for one agent decision point.
 
     The top-level ``raw_output``, ``json_parse_ok``, ``schema_valid``,
-    ``pre_masking_legal``, and ``initial_error`` fields **always** reflect the
+    ``pre_masking_legal``, ``initial_error``, ``initial_truncated``,
+    ``finish_reason``, and ``reasoning_content`` fields **always** reflect the
     first raw model response before any masking, repair, retry, or fallback.
     """
 
@@ -316,16 +339,13 @@ class DecisionTrace:
     initial_client_error: bool = False
     token_usage: TokenUsage | None = None
     attempts: tuple[DecisionAttempt, ...] = ()
+    reasoning_content: str | None = None
+    finish_reason: str | None = None
+    initial_truncated: bool = False
+    fence_recovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert this trace into a JSON-serializable dictionary."""
-        usage_dict: dict[str, int | None] | None = None
-        if self.token_usage is not None:
-            usage_dict = {
-                "prompt_tokens": self.token_usage.prompt_tokens,
-                "completion_tokens": self.token_usage.completion_tokens,
-                "total_tokens": self.token_usage.total_tokens,
-            }
         return {
             "turn": self.turn,
             "phase": self.phase,
@@ -345,8 +365,12 @@ class DecisionTrace:
             "initial_latency_ms": self.initial_latency_ms,
             "initial_error": self.initial_error,
             "initial_client_error": self.initial_client_error,
-            "token_usage": usage_dict,
+            "token_usage": token_usage_to_dict(self.token_usage),
             "attempts": [a.to_dict() for a in self.attempts],
+            "reasoning_content": self.reasoning_content,
+            "finish_reason": self.finish_reason,
+            "initial_truncated": self.initial_truncated,
+            "fence_recovered": self.fence_recovered,
         }
 
 
@@ -357,6 +381,8 @@ class TelemetrySummary:
     Initial transport/API failures are tracked separately in ``client_error_count``
     and excluded from ``pre_masking_illegal_count`` and
     ``pre_masking_illegal_rate`` so outages do not inflate model error rates.
+    Token-limit truncations (``finish_reason="length"``) are counted in
+    ``truncated_count`` and included in ``pre_masking_illegal_count``.
     """
 
     total_decisions: int
@@ -375,6 +401,9 @@ class TelemetrySummary:
     total_prompt_tokens: int
     total_completion_tokens: int
     total_tokens: int
+    truncated_count: int = 0
+    total_reasoning_tokens: int = 0
+    fence_recovered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -385,6 +414,8 @@ class TelemetrySummary:
             "json_parse_error_count": self.json_parse_error_count,
             "schema_invalid_count": self.schema_invalid_count,
             "illegal_action_id_count": self.illegal_action_id_count,
+            "truncated_count": self.truncated_count,
+            "fence_recovered_count": self.fence_recovered_count,
             "client_error_count": self.client_error_count,
             "retry_recovered_count": self.retry_recovered_count,
             "fallback_count": self.fallback_count,
@@ -394,38 +425,8 @@ class TelemetrySummary:
             "total_prompt_tokens": self.total_prompt_tokens,
             "total_completion_tokens": self.total_completion_tokens,
             "total_tokens": self.total_tokens,
+            "total_reasoning_tokens": self.total_reasoning_tokens,
         }
-
-
-def _aggregate_token_usage(attempts: Sequence[DecisionAttempt]) -> TokenUsage | None:
-    prompt_sum = 0
-    completion_sum = 0
-    total_sum = 0
-    saw_prompt = False
-    saw_completion = False
-    saw_total = False
-
-    for attempt in attempts:
-        usage = attempt.token_usage
-        if usage is None:
-            continue
-        if usage.prompt_tokens is not None:
-            prompt_sum += usage.prompt_tokens
-            saw_prompt = True
-        if usage.completion_tokens is not None:
-            completion_sum += usage.completion_tokens
-            saw_completion = True
-        if usage.total_tokens is not None:
-            total_sum += usage.total_tokens
-            saw_total = True
-
-    if not (saw_prompt or saw_completion or saw_total):
-        return None
-    return TokenUsage(
-        prompt_tokens=prompt_sum if saw_prompt else None,
-        completion_tokens=completion_sum if saw_completion else None,
-        total_tokens=total_sum if saw_total else None,
-    )
 
 
 def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
@@ -449,6 +450,9 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
             total_prompt_tokens=0,
             total_completion_tokens=0,
             total_tokens=0,
+            truncated_count=0,
+            total_reasoning_tokens=0,
+            fence_recovered_count=0,
         )
 
     legal_count = 0
@@ -456,6 +460,8 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
     json_err_count = 0
     schema_err_count = 0
     illegal_id_count = 0
+    truncated_count = 0
+    fence_recovered_count = 0
     client_err_count = 0
     retry_recovered = 0
     fallback_count = 0
@@ -464,6 +470,7 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_tokens = 0
+    total_reasoning_tokens = 0
 
     for trace in traces:
         if trace.pre_masking_legal:
@@ -474,7 +481,9 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
                 retry_recovered += 1
         else:
             illegal_count += 1
-            if not trace.json_parse_ok:
+            if trace.initial_truncated:
+                truncated_count += 1
+            elif not trace.json_parse_ok:
                 json_err_count += 1
             elif not trace.schema_valid:
                 schema_err_count += 1
@@ -484,6 +493,8 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
             if not trace.used_fallback and trace.retry_count > 0:
                 retry_recovered += 1
 
+        if trace.fence_recovered:
+            fence_recovered_count += 1
         if trace.used_fallback:
             fallback_count += 1
         total_retries += trace.retry_count
@@ -496,6 +507,8 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
                 total_completion_tokens += trace.token_usage.completion_tokens
             if trace.token_usage.total_tokens is not None:
                 total_tokens += trace.token_usage.total_tokens
+            if trace.token_usage.reasoning_tokens is not None:
+                total_reasoning_tokens += trace.token_usage.reasoning_tokens
 
     model_decisions = total - client_err_count
     illegal_rate = (illegal_count / model_decisions) if model_decisions > 0 else 0.0
@@ -517,6 +530,9 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
         total_prompt_tokens=total_prompt_tokens,
         total_completion_tokens=total_completion_tokens,
         total_tokens=total_tokens,
+        truncated_count=truncated_count,
+        total_reasoning_tokens=total_reasoning_tokens,
+        fence_recovered_count=fence_recovered_count,
     )
 
 
@@ -528,17 +544,28 @@ def _format_retry_prompt(
     max_echo_chars: int = 500,
 ) -> str:
     range_hint = _format_legal_numbers(legal_numbers)
-    preview = last_attempt.raw_output
-    if len(preview) > max_echo_chars:
-        preview = preview[:max_echo_chars] + "... [truncated]"
-    feedback = (
-        f"Your previous response was invalid and rejected before execution.\n"
-        f"Error: {last_attempt.error}\n"
-        f"Previous raw response: {preview!r}\n"
-        f"You MUST respond with ONLY a single JSON object matching "
-        f'{{"action_id": <integer {range_hint}>, "reasoning": "<string>"}} '
-        f"with no extra fields and no surrounding text."
-    )
+    if last_attempt.truncated:
+        feedback = (
+            "Your previous response was truncated at the token limit "
+            "(finish_reason='length') before producing a complete JSON decision.\n"
+            "Keep your reasoning concise so the final JSON object fits within the "
+            "token limit.\n"
+            "You MUST respond with ONLY a single JSON object matching "
+            f'{{"action_id": <integer {range_hint}>, "reasoning": "<string>"}} '
+            "with no extra fields and no surrounding text."
+        )
+    else:
+        preview = last_attempt.raw_output
+        if len(preview) > max_echo_chars:
+            preview = preview[:max_echo_chars] + "... [truncated]"
+        feedback = (
+            f"Your previous response was invalid and rejected before execution.\n"
+            f"Error: {last_attempt.error}\n"
+            f"Previous raw response: {preview!r}\n"
+            f"You MUST respond with ONLY a single JSON object matching "
+            f'{{"action_id": <integer {range_hint}>, "reasoning": "<string>"}} '
+            f"with no extra fields and no surrounding text."
+        )
     return f"{base_prompt}\n\nRetry Feedback (attempt {last_attempt.attempt_index + 2}):\n{feedback}"
 
 
@@ -554,6 +581,7 @@ class LLMAgent:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         include_card_context: bool = True,
         max_discard_cards: int | None = None,
+        strip_markdown_fences: bool = False,
         fallback_policy: FallbackPolicy = _default_fallback_policy,
         trace_sink: Callable[[DecisionTrace], None] | None = None,
     ) -> None:
@@ -572,9 +600,15 @@ class LLMAgent:
         self._system_prompt = system_prompt
         self._include_card_context = include_card_context
         self._max_discard_cards = max_discard_cards
+        self._strip_markdown_fences = strip_markdown_fences
         self._fallback_policy = fallback_policy
         self._trace_sink = trace_sink
         self._traces: list[DecisionTrace] = []
+
+    @property
+    def client(self) -> LLMClient:
+        """Return the underlying ``LLMClient`` instance."""
+        return self._client
 
     @property
     def traces(self) -> tuple[DecisionTrace, ...]:
@@ -605,7 +639,7 @@ class LLMAgent:
         prompt_text: str,
         response_schema: dict[str, Any],
         legal_numbers: set[int],
-    ) -> DecisionAttempt:
+    ) -> tuple[DecisionAttempt, ValidationResult | None]:
         started = time.perf_counter()
         try:
             response = self._client.generate(
@@ -616,22 +650,51 @@ class LLMAgent:
             )
         except LLMClientError as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
-            return DecisionAttempt(
-                attempt_index=attempt_index,
-                raw_output="",
-                json_parse_ok=False,
-                schema_valid=False,
-                is_legal=False,
-                parsed_action_number=None,
-                reasoning=None,
-                error=f"client_error: {exc}",
-                latency_ms=elapsed_ms,
-                token_usage=None,
-                client_error=True,
+            return (
+                DecisionAttempt(
+                    attempt_index=attempt_index,
+                    raw_output="",
+                    json_parse_ok=False,
+                    schema_valid=False,
+                    is_legal=False,
+                    parsed_action_number=None,
+                    reasoning=None,
+                    error=f"client_error: {exc}",
+                    latency_ms=elapsed_ms,
+                    token_usage=None,
+                    client_error=True,
+                ),
+                None,
             )
 
         validation = validate_decision_response(response.raw_text, legal_numbers)
-        return DecisionAttempt(
+        truncated = response.finish_reason == "length" and not validation.json_parse_ok
+        error = validation.error
+        if truncated:
+            if not response.raw_text.strip():
+                error = (
+                    "truncated: response hit token limit (finish_reason='length') "
+                    "before completing a JSON decision"
+                )
+            else:
+                error = (
+                    "truncated: response hit token limit (finish_reason='length'); "
+                    f"{validation.error}"
+                )
+
+        recovered_result: ValidationResult | None = None
+        if (
+            self._strip_markdown_fences
+            and not truncated
+            and not validation.json_parse_ok
+        ):
+            stripped = _strip_markdown_code_fence(response.raw_text)
+            if stripped is not None:
+                candidate = validate_decision_response(stripped, legal_numbers)
+                if candidate.is_legal:
+                    recovered_result = candidate
+
+        attempt = DecisionAttempt(
             attempt_index=attempt_index,
             raw_output=response.raw_text,
             json_parse_ok=validation.json_parse_ok,
@@ -639,11 +702,16 @@ class LLMAgent:
             is_legal=validation.is_legal,
             parsed_action_number=validation.parsed_action_number,
             reasoning=validation.reasoning,
-            error=validation.error,
+            error=error,
             latency_ms=response.latency_ms,
             token_usage=response.token_usage,
             client_error=False,
+            finish_reason=response.finish_reason,
+            reasoning_content=response.reasoning_content,
+            truncated=truncated,
+            fence_recovered=recovered_result is not None,
         )
+        return attempt, recovered_result
 
     def select_action(self, state: GameState, legal_actions: Sequence[Action]) -> str:
         """Choose a legal engine ``action_id`` while recording pre-masking telemetry."""
@@ -661,19 +729,27 @@ class LLMAgent:
         schema = build_decision_schema(legal_numbers)
 
         attempts: list[DecisionAttempt] = []
-        accepted: DecisionAttempt | None = None
+        accepted_action_number: int | None = None
+        accepted_reasoning: str | None = None
+        accepted_via_fence = False
         current_prompt = prompt.text
 
         for attempt_index in range(self._max_retries + 1):
-            attempt = self._invoke_attempt(
+            attempt, recovered = self._invoke_attempt(
                 attempt_index,
                 current_prompt,
                 schema,
                 legal_number_set,
             )
             attempts.append(attempt)
-            if attempt.is_legal:
-                accepted = attempt
+            if attempt.is_legal and attempt.parsed_action_number is not None:
+                accepted_action_number = attempt.parsed_action_number
+                accepted_reasoning = attempt.reasoning
+                break
+            if recovered is not None and recovered.parsed_action_number is not None:
+                accepted_action_number = recovered.parsed_action_number
+                accepted_reasoning = recovered.reasoning
+                accepted_via_fence = True
                 break
             if attempt_index < self._max_retries:
                 if attempt.client_error:
@@ -690,12 +766,12 @@ class LLMAgent:
         initial = attempts[0]
         retry_count = len(attempts) - 1
         total_latency_ms = sum(a.latency_ms for a in attempts)
-        aggregated_usage = _aggregate_token_usage(attempts)
+        aggregated_usage = aggregate_token_usages([a.token_usage for a in attempts])
 
-        if accepted is not None and accepted.parsed_action_number is not None:
-            chosen_num: int | None = accepted.parsed_action_number
+        if accepted_action_number is not None:
+            chosen_num: int | None = accepted_action_number
             final_action_id = prompt.action_id_for_number(chosen_num)
-            reasoning = accepted.reasoning if accepted.reasoning is not None else ""
+            reasoning = accepted_reasoning if accepted_reasoning is not None else ""
             used_fallback = False
         else:
             legal_id_set = {a.action_id for a in legal_actions}
@@ -730,6 +806,10 @@ class LLMAgent:
             initial_client_error=initial.client_error,
             token_usage=aggregated_usage,
             attempts=tuple(attempts),
+            reasoning_content=initial.reasoning_content,
+            finish_reason=initial.finish_reason,
+            initial_truncated=initial.truncated,
+            fence_recovered=accepted_via_fence,
         )
         self._record_trace(trace)
         return final_action_id

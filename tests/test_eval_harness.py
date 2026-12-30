@@ -64,6 +64,7 @@ def _make_game_record(
     retry_recovered_count: int = 0,
     fallback_count: int = 0,
     token_usage: TokenUsage | None = None,
+    truncated_count: int = 0,
 ) -> GameEvalRecord:
     won = (
         not stalled
@@ -107,6 +108,7 @@ def _make_game_record(
         retry_recovered_count=retry_recovered_count,
         fallback_count=fallback_count,
         token_usage=token_usage,
+        truncated_count=truncated_count,
     )
 
 
@@ -308,6 +310,45 @@ class TestMetricAggregation(unittest.TestCase):
         self.assertAlmostEqual(summary.fallback_rate or 0.0, 1 / 5)
         assert summary.llm_telemetry is not None
         self.assertEqual(summary.llm_telemetry.total_tokens, 120)
+
+    def test_summarize_eval_results_reasoning_tokens_and_truncation_fallback(self) -> None:
+        games = [
+            _make_game_record(
+                seed=1,
+                is_llm_agent=True,
+                agent_decisions=4,
+                pre_masking_legal_count=2,
+                pre_masking_illegal_count=2,
+                json_parse_error_count=1,
+                truncated_count=1,
+                token_usage=TokenUsage(
+                    prompt_tokens=100,
+                    completion_tokens=80,
+                    total_tokens=180,
+                    reasoning_tokens=55,
+                ),
+            ),
+            _make_game_record(
+                seed=2,
+                is_llm_agent=True,
+                agent_decisions=2,
+                pre_masking_legal_count=1,
+                pre_masking_illegal_count=1,
+                truncated_count=1,
+                token_usage=TokenUsage(
+                    prompt_tokens=50,
+                    completion_tokens=40,
+                    total_tokens=90,
+                    reasoning_tokens=25,
+                ),
+            ),
+        ]
+        summary = summarize_eval_results(games)
+        assert summary.llm_telemetry is not None
+        self.assertEqual(summary.llm_telemetry.truncated_count, 2)
+        self.assertEqual(summary.llm_telemetry.json_parse_error_count, 1)
+        self.assertEqual(summary.llm_telemetry.total_reasoning_tokens, 80)
+        self.assertEqual(summary.llm_telemetry.total_tokens, 270)
 
     def test_summarize_eval_results_per_turn_latency_from_turns(self) -> None:
         games = [
@@ -526,6 +567,93 @@ class TestEvalHarnessExecution(unittest.TestCase):
         self.assertIn("llm:mock-model", table)
         self.assertIn("75.0%", table)
 
+    def test_eval_harness_persists_reasoning_telemetry_and_truncation(self) -> None:
+        script = [
+            LLMResponse(
+                raw_text="",
+                latency_ms=50.0,
+                token_usage=TokenUsage(20, 100, 120, reasoning_tokens=100),
+                finish_reason="length",
+                reasoning_content="Hit max_tokens while thinking",
+            ),
+            LLMResponse(
+                raw_text='{"action_id": 1, "reasoning": "recovered"}',
+                latency_ms=15.0,
+                token_usage=TokenUsage(25, 20, 45, reasoning_tokens=10),
+                finish_reason="stop",
+            ),
+            LLMResponse(
+                raw_text='```json\n{"action_id": 1, "reasoning": "fenced"}\n```',
+                latency_ms=12.0,
+                token_usage=TokenUsage(20, 15, 35, reasoning_tokens=5),
+                finish_reason="stop",
+                reasoning_content="Fenced reasoning trace",
+            ),
+        ]
+        client = MockLLMClient(script)
+        _name, factory, _model = build_agent_factory(
+            "llm",
+            model="thinking-mock",
+            max_retries=1,
+            strip_markdown_fences=True,
+            client=client,
+        )
+        res = evaluate_agent(factory, [101], seed_set="custom", max_steps=500)
+        self.assertEqual(len(res.turns), 2)
+        self.assertEqual(res.turns[0].reasoning_content, "Hit max_tokens while thinking")
+        self.assertEqual(res.turns[0].finish_reason, "length")
+        self.assertTrue(res.turns[0].initial_truncated)
+        self.assertFalse(res.turns[0].initial_client_error)
+        self.assertFalse(res.turns[0].fence_recovered)
+        assert res.turns[0].token_usage is not None
+        self.assertEqual(res.turns[0].token_usage.reasoning_tokens, 110)
+
+        self.assertEqual(res.turns[1].reasoning_content, "Fenced reasoning trace")
+        self.assertTrue(res.turns[1].fence_recovered)
+        self.assertEqual(res.turns[1].retry_count, 0)
+
+        assert res.summary.llm_telemetry is not None
+        self.assertEqual(res.summary.llm_telemetry.truncated_count, 1)
+        self.assertEqual(res.summary.llm_telemetry.json_parse_error_count, 1)
+        self.assertEqual(res.summary.llm_telemetry.fence_recovered_count, 1)
+        self.assertEqual(res.summary.llm_telemetry.client_error_count, 0)
+        self.assertEqual(res.summary.llm_telemetry.total_reasoning_tokens, 115)
+        self.assertAlmostEqual(res.summary.truncated_rate or 0.0, 0.5)
+        self.assertAlmostEqual(
+            (res.summary.json_parse_error_rate or 0.0)
+            + (res.summary.schema_error_rate or 0.0)
+            + (res.summary.illegal_action_id_rate or 0.0)
+            + (res.summary.truncated_rate or 0.0),
+            res.summary.pre_masking_illegal_rate or 0.0,
+        )
+        self.assertEqual(res.games[0].fence_recovered_count, 1)
+
+        # Reconstructing EvalSummary solely from GameEvalRecord preserves truncated_rate
+        # and fence_recovered_count.
+        game_only_summary = summarize_eval_results(res.games)
+        assert game_only_summary.llm_telemetry is not None
+        self.assertAlmostEqual(game_only_summary.truncated_rate or 0.0, 0.5)
+        self.assertEqual(game_only_summary.llm_telemetry.truncated_count, 1)
+        self.assertEqual(game_only_summary.llm_telemetry.fence_recovered_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = write_eval_artifacts([res], tmpdir)
+            summary_json = json.loads(paths["summary"].read_text(encoding="utf-8"))
+            self.assertAlmostEqual(summary_json["agents"][0]["truncated_rate"], 0.5)
+            telemetry = summary_json["agents"][0]["llm_telemetry"]
+            self.assertEqual(telemetry["truncated_count"], 1)
+            self.assertEqual(telemetry["fence_recovered_count"], 1)
+            self.assertEqual(telemetry["total_reasoning_tokens"], 115)
+            turn_rows = [
+                json.loads(line)
+                for line in paths["turns"].read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(turn_rows[0]["reasoning_content"], "Hit max_tokens while thinking")
+            self.assertTrue(turn_rows[0]["initial_truncated"])
+            self.assertEqual(turn_rows[0]["token_usage"]["reasoning_tokens"], 110)
+            self.assertTrue(turn_rows[1]["fence_recovered"])
+
     def test_stall_invariant_and_exception_tracking(self) -> None:
         # Stall with tight max_steps.
         stalled_res = evaluate_agent(
@@ -630,11 +758,125 @@ class TestRunEvalCLI(unittest.TestCase):
             ["--agent", "heuristic", "--max-steps", "-1"],
             ["--agent", "heuristic", "--max-retries", "-1"],
             ["--agent", "heuristic", "--max-discard-cards", "0"],
+            ["--agent", "llm", "--model", "m", "--extra-body", "not-json"],
+            ["--agent", "llm", "--model", "m", "--extra-body", "[1,2]"],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"top_p": NaN}'],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"stream": true}'],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"messages": []}'],
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
                 code = run_eval.main(bad_args)
             self.assertEqual(code, 2, f"Expected exit code 2 for {bad_args}")
+
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                run_eval.main(["--agent", "llm", "--temperature", "0.5", "--omit-temperature"])
+        self.assertEqual(ctx.exception.code, 2)
+
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                run_eval.main(["--agent", "llm", "--response-format", "xml"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_cli_records_resolved_llm_env_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(
+                "os.environ",
+                {
+                    "ASTRO_KNIGHTS_LLM_API_KEY": "k",
+                    "ASTRO_KNIGHTS_LLM_MODEL": "env-thinker",
+                    "ASTRO_KNIGHTS_LLM_TEMPERATURE": "none",
+                    "ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT": "none",
+                    "ASTRO_KNIGHTS_LLM_EXTRA_BODY": '{"reasoning_effort": "high"}',
+                },
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    return_value=LLMResponse(
+                        raw_text='{"action_id": 1, "reasoning": "ok"}',
+                        latency_ms=1.0,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "2",
+                                "--output-dir",
+                                tmpdir,
+                            ]
+                        )
+            self.assertEqual(code, 0)
+            summary = json.loads((Path(tmpdir) / "summary.json").read_text(encoding="utf-8"))
+            meta = summary["agents"][0]["metadata"]
+            self.assertTrue(meta["omit_temperature"])
+            self.assertEqual(meta["response_format"], "none")
+            self.assertEqual(meta["extra_body"], {"reasoning_effort": "high"})
+
+        # Default LLM run logs effective response_format="json_schema" rather than null.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(
+                "os.environ",
+                {"ASTRO_KNIGHTS_LLM_API_KEY": "k", "ASTRO_KNIGHTS_LLM_MODEL": "default-m"},
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    return_value=LLMResponse(
+                        raw_text='{"action_id": 1, "reasoning": "ok"}',
+                        latency_ms=1.0,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "2",
+                                "--output-dir",
+                                tmpdir,
+                            ]
+                        )
+            self.assertEqual(code, 0)
+            summary = json.loads((Path(tmpdir) / "summary.json").read_text(encoding="utf-8"))
+            meta = summary["agents"][0]["metadata"]
+            self.assertFalse(meta["omit_temperature"])
+            self.assertEqual(meta["response_format"], "json_schema")
+            self.assertIsNone(meta["extra_body"])
+
+    def test_build_agent_factory_reasoning_payload_options(self) -> None:
+        mock_client = MockLLMClient([])
+        with self.assertRaises(ValueError):
+            build_agent_factory(
+                "llm",
+                model="m",
+                temperature=0.5,
+                omit_temperature=True,
+                allow_empty_api_key=True,
+            )
+        with patch("astro_knights_agent.eval_harness.OpenAICompatibleLLMClient") as cls_mock:
+            cls_mock.return_value = mock_client
+            build_agent_factory(
+                "llm",
+                model="o3-mini",
+                api_key="k",
+                omit_temperature=True,
+                response_format="none",
+                extra_body={"reasoning_effort": "medium"},
+            )
+            _, kwargs = cls_mock.call_args
+            self.assertIsNone(kwargs["temperature"])
+            self.assertEqual(kwargs["response_format"], "none")
+            self.assertEqual(kwargs["extra_body"], {"reasoning_effort": "medium"})
 
     def test_eager_validation_in_build_agent_factory_and_llm_agent(self) -> None:
         mock_client = MockLLMClient([])
