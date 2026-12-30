@@ -30,15 +30,21 @@ _OPTION_INSTANCE_KEYS: tuple[str, ...] = (
 
 # Unambiguous phrase patterns used ONLY for structured rules text that does not
 # carry its own ``.keywords`` tuple (hero/homeworld abilities, boss rules,
-# difficulty tokens, and active level token text). Deliberately omits ``or``
-# (to avoid matching "or more") and ``activate`` (to avoid matching player
-# "Activate during your main phase" ability text).
+# difficulty tokens, and active level token text). ``activate``, ``buy``,
+# ``instant``, and ``or`` match uppercase only to avoid false positives on
+# lowercase prose (e.g. "or more") and title-case player ability phrasing
+# (e.g. "Activate during your main phase").
 _TEXT_KEYWORD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("activate", re.compile(r"\bACTIVATE\b")),
     ("ally", re.compile(r"\ball(?:y|ies)\b", re.IGNORECASE)),
-    ("attack", re.compile(r"\battack\b", re.IGNORECASE)),
+    ("attack", re.compile(r"\battack(?:s|ed|ing)?\b", re.IGNORECASE)),
+    ("buy", re.compile(r"\bBUY\b")),
     ("destroy", re.compile(r"\bdestroy(?:s|ed|ing)?\b", re.IGNORECASE)),
     ("energy", re.compile(r"\{energy\}|\benergy\b", re.IGNORECASE)),
+    ("equip", re.compile(r"\bequip(?:s|ped|ping)?\b", re.IGNORECASE)),
     ("exhausted", re.compile(r"\bexhaust(?:s|ed|ing|ion)?\b", re.IGNORECASE)),
+    ("instant", re.compile(r"\bINSTANT\b")),
+    ("or", re.compile(r"\bOR\b")),
     ("overcharge", re.compile(r"\bovercharge\b", re.IGNORECASE)),
     ("power_up", re.compile(r"\bpowers?\s+(?:up|down)\b|\bfull\s+power\b", re.IGNORECASE)),
     ("slot", re.compile(r"\bslots?\b", re.IGNORECASE)),
@@ -392,7 +398,8 @@ def retrieve_card_context(state: GameState) -> CardRagContext:
       injected cards, abilities, and boss rules/tokens.
 
     Raises ``KeyError`` if an active card instance references a ``card_id``
-    missing from ``GameState.card_catalog`` or ``GameState.boss_card_catalog``.
+    missing from ``GameState.card_catalog`` or ``GameState.boss_card_catalog``,
+    or if a referenced keyword ID is missing from ``GameState.keywords``.
     """
     card_defs: dict[str, CardDef] = {c.id: c for c in state.card_catalog}
     boss_defs: dict[str, BossCardDef] = {c.id: c for c in state.boss_card_catalog}
@@ -506,7 +513,9 @@ def retrieve_card_context(state: GameState) -> CardRagContext:
     )
 
     keyword_entries: list[KeywordEntry] = []
-    for kw_id in sorted(k for k in keyword_ids if k in kw_defs):
+    for kw_id in sorted(keyword_ids):
+        if kw_id not in kw_defs:
+            raise KeyError(f"Keyword id {kw_id!r} not found in GameState.keywords")
         kw = kw_defs[kw_id]
         keyword_entries.append(
             KeywordEntry(

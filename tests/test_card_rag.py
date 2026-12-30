@@ -350,7 +350,7 @@ class TestCardRag(unittest.TestCase):
             base.market_row,
             supply_decks=tuple(replace(d, cards=()) for d in base.market_row.supply_decks),
         )
-        # Also include a non-top supply card referenced by heliosphere_gain_weapon.
+        # Also include a synthetic non-top supply card reference via option instance_id.
         echo_def = card_defs["echo_ray"]
         hidden_supply = CardInstance(
             instance_id="echo_ray_hidden",
@@ -389,9 +389,9 @@ class TestCardRag(unittest.TestCase):
             options=pending_disc.options
             + (
                 PendingOption(
-                    option_id="helio:echo",
+                    option_id="supply:echo",
                     label="Gain Echo Ray",
-                    kind="heliosphere_gain_weapon",
+                    kind="synthetic_supply_target",
                     data=(("instance_id", hidden_supply.instance_id),),
                 ),
             ),
@@ -478,6 +478,89 @@ class TestCardRag(unittest.TestCase):
         self.assertEqual({c.card_id for c in rag_lvl3.boss_cards}, {d0.card_id, d1.card_id})
         self.assertNotIn(d2.card_id, {c.card_id for c in rag_lvl3.boss_cards})
 
+        # 4. lvl3_reorder with first_id/second_id pulls both droids, excluding unrevealed ones.
+        lvl3_reorder_state = replace(
+            lvl3_state,
+            pending_resolution=PendingResolution(
+                decision_id="lvl3_reorder_test",
+                set_id=base.core_set_id,
+                source_id="level_3",
+                prompt="Reorder remaining revealed droids.",
+                kind="level_3_reorder_rest",
+                return_phase=TurnPhase.BOSS_DRAW,
+                options=(
+                    PendingOption(
+                        option_id="lvl3_order:0_1",
+                        label=f"Top: {d0.card_id}, Second: {d1.card_id}",
+                        kind="lvl3_reorder",
+                        data=(("first_id", d0.instance_id), ("second_id", d1.instance_id)),
+                    ),
+                    PendingOption(
+                        option_id="lvl3_order:1_0",
+                        label=f"Top: {d1.card_id}, Second: {d0.card_id}",
+                        kind="lvl3_reorder",
+                        data=(("first_id", d1.instance_id), ("second_id", d0.instance_id)),
+                    ),
+                ),
+            ),
+        )
+        rag_lvl3_reorder = retrieve_card_context(lvl3_reorder_state)
+        self.assertEqual({c.card_id for c in rag_lvl3_reorder.boss_cards}, {d0.card_id, d1.card_id})
+        self.assertNotIn(d2.card_id, {c.card_id for c in rag_lvl3_reorder.boss_cards})
+
+    def test_text_keyword_patterns_inflections_and_uppercase_only(self) -> None:
+        base = _advance_to_phase(build_initial_mvp_state(rng_seed=1), TurnPhase.PLAYER_MAIN)
+        boss_base = replace(
+            base.boss,
+            exhaust_trigger=replace(base.boss.exhaust_trigger, keywords=()),
+            pending_triggers=(),
+            discard_pile=(),
+            side_discard_pile=(),
+            minions_in_play=(),
+            active_level_token=None,
+        )
+        player_base = replace(
+            base.players[0],
+            hand=(),
+            equipped_weapons=(),
+            play_area=(),
+            active_effects=(),
+        )
+        empty_market = replace(
+            base.market_row,
+            supply_decks=tuple(replace(d, cards=()) for d in base.market_row.supply_decks),
+        )
+
+        # Lowercase prose / title-case "Activate" must NOT match uppercase-only keywords.
+        quiet_state = replace(
+            base,
+            players=(player_base,),
+            market_row=empty_market,
+            boss=replace(
+                boss_base,
+                rules=("Activate to buy 1 or more cards.",),
+            ),
+        )
+        quiet_kws = {k.id for k in retrieve_card_context(quiet_state).keywords}
+        self.assertTrue(quiet_kws.isdisjoint({"activate", "buy", "instant", "or"}))
+
+        # Inflected attack/equip and uppercase OR/ACTIVATE/INSTANT/BUY DO match.
+        rich_state = replace(
+            base,
+            players=(player_base,),
+            market_row=empty_market,
+            boss=replace(
+                boss_base,
+                rules=(
+                    "When a minion attacks, equipping a weapon triggers INSTANT OR ACTIVATE, or BUY.",
+                ),
+            ),
+        )
+        rich_kws = {k.id for k in retrieve_card_context(rich_state).keywords}
+        self.assertTrue(
+            {"attack", "equip", "instant", "or", "activate", "buy"}.issubset(rich_kws)
+        )
+
     def test_difficulty_token_and_level_token_keywords(self) -> None:
         base = _advance_to_phase(build_initial_mvp_state(rng_seed=1), TurnPhase.PLAYER_MAIN)
         nm_tok = next(t for t in base.boss.level_tokens if t.level == 4).nightmare
@@ -526,15 +609,47 @@ class TestCardRag(unittest.TestCase):
     def test_missing_catalog_card_raises_key_error(self) -> None:
         base = _advance_to_phase(build_initial_mvp_state(rng_seed=1), TurnPhase.PLAYER_MAIN)
         card = base.players[0].hand[0]
-        # Bypass GameState.__post_init__ to simulate a catalog drift where an active card is missing.
-        bad_state = replace(base, players=(replace(base.players[0], hand=(card,)),))
-        object.__setattr__(
-            bad_state,
-            "card_catalog",
-            tuple(c for c in bad_state.card_catalog if c.id != card.card_id),
-        )
-        with self.assertRaises(KeyError):
-            retrieve_card_context(bad_state)
+        # Bypass GameState.__post_init__ to simulate catalog drift.
+        with self.subTest(catalog="card_catalog"):
+            bad_state = replace(base, players=(replace(base.players[0], hand=(card,)),))
+            object.__setattr__(
+                bad_state,
+                "card_catalog",
+                tuple(c for c in bad_state.card_catalog if c.id != card.card_id),
+            )
+            with self.assertRaises(KeyError):
+                retrieve_card_context(bad_state)
+
+        with self.subTest(catalog="boss_card_catalog"):
+            bcard = (base.boss.deck + base.boss.discard_pile + base.boss.side_deck)[0]
+            bad_boss_state = replace(
+                base,
+                boss=replace(
+                    base.boss,
+                    deck=tuple(c for c in base.boss.deck if c.instance_id != bcard.instance_id),
+                    side_deck=tuple(c for c in base.boss.side_deck if c.instance_id != bcard.instance_id),
+                    discard_pile=(bcard,),
+                ),
+            )
+            object.__setattr__(
+                bad_boss_state,
+                "boss_card_catalog",
+                tuple(c for c in bad_boss_state.boss_card_catalog if c.id != bcard.card_id),
+            )
+            with self.assertRaises(KeyError):
+                retrieve_card_context(bad_boss_state)
+
+        with self.subTest(catalog="keywords"):
+            kw_card = next(c for c in base.players[0].hand if c.keywords)
+            missing_kw = kw_card.keywords[0]
+            bad_kw_state = replace(base, players=(replace(base.players[0], hand=(kw_card,)),))
+            object.__setattr__(
+                bad_kw_state,
+                "keywords",
+                tuple(k for k in bad_kw_state.keywords if k.id != missing_kw),
+            )
+            with self.assertRaises(KeyError):
+                retrieve_card_context(bad_kw_state)
 
     def test_end_to_end_full_games_cover_all_active_cards_deterministically(self) -> None:
         for seed in (0, 3, 12):
