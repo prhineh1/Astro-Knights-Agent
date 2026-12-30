@@ -14,12 +14,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException
 import json
+import math
 import os
 import time
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+_MAX_ERROR_BODY_BYTES = 4096
 
 
 class LLMClientError(RuntimeError):
@@ -193,7 +197,17 @@ def _extract_raw_content(payload: dict[str, Any]) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content
-    raise LLMClientError("LLM API response 'choices[0].message.content' must be a string.")
+    details: list[str] = []
+    refusal = message.get("refusal")
+    if isinstance(refusal, str) and refusal:
+        details.append(f"refusal={refusal!r}")
+    finish_reason = first.get("finish_reason")
+    if isinstance(finish_reason, str) and finish_reason:
+        details.append(f"finish_reason={finish_reason!r}")
+    suffix = f" ({'; '.join(details)})" if details else ""
+    raise LLMClientError(
+        f"LLM API response 'choices[0].message.content' must be a string{suffix}."
+    )
 
 
 class OpenAICompatibleLLMClient:
@@ -222,10 +236,14 @@ class OpenAICompatibleLLMClient:
             raise ValueError("model must be a non-empty string.")
         if not base_url or not base_url.strip():
             raise ValueError("base_url must be a non-empty string.")
-        if temperature < 0:
-            raise ValueError(f"temperature must be non-negative, got {temperature}")
-        if timeout_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError(
+                f"temperature must be finite and non-negative, got {temperature}"
+            )
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError(
+                f"timeout_s must be finite and positive, got {timeout_s}"
+            )
         if max_tokens is not None and max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive or None, got {max_tokens}")
 
@@ -281,14 +299,14 @@ class OpenAICompatibleLLMClient:
                 "Missing model name. Set ASTRO_KNIGHTS_LLM_MODEL or OPENAI_MODEL."
             )
 
-        raw_temp = os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE")
-        temperature = float(raw_temp) if raw_temp is not None else default_temperature
+        raw_temp = (os.getenv("ASTRO_KNIGHTS_LLM_TEMPERATURE") or "").strip()
+        temperature = float(raw_temp) if raw_temp else default_temperature
 
-        raw_timeout = os.getenv("ASTRO_KNIGHTS_LLM_TIMEOUT")
-        timeout_s = float(raw_timeout) if raw_timeout is not None else default_timeout_s
+        raw_timeout = (os.getenv("ASTRO_KNIGHTS_LLM_TIMEOUT") or "").strip()
+        timeout_s = float(raw_timeout) if raw_timeout else default_timeout_s
 
-        raw_max_tokens = os.getenv("ASTRO_KNIGHTS_LLM_MAX_TOKENS")
-        max_tokens = int(raw_max_tokens) if raw_max_tokens is not None else None
+        raw_max_tokens = (os.getenv("ASTRO_KNIGHTS_LLM_MAX_TOKENS") or "").strip()
+        max_tokens = int(raw_max_tokens) if raw_max_tokens else None
 
         return cls(
             model=model,
@@ -346,7 +364,7 @@ class OpenAICompatibleLLMClient:
             system_prompt=system_prompt,
             schema_name=schema_name,
         )
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(payload, allow_nan=False).encode("utf-8")
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
@@ -361,7 +379,13 @@ class OpenAICompatibleLLMClient:
         except HTTPError as exc:
             error_body = ""
             try:
-                error_body = exc.read().decode("utf-8", errors="replace")
+                chunk = exc.read(_MAX_ERROR_BODY_BYTES + 1)
+                truncated = len(chunk) > _MAX_ERROR_BODY_BYTES
+                if truncated:
+                    chunk = chunk[:_MAX_ERROR_BODY_BYTES]
+                error_body = chunk.decode("utf-8", errors="replace")
+                if truncated:
+                    error_body += "... [truncated]"
             except Exception:
                 pass
             finally:
@@ -370,7 +394,7 @@ class OpenAICompatibleLLMClient:
             raise LLMClientError(
                 f"LLM API HTTP error {exc.code} from {endpoint}{detail}"
             ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, HTTPException, TimeoutError, OSError) as exc:
             raise LLMClientError(f"LLM API request failed for {endpoint}: {exc}") from exc
         latency_ms = (time.perf_counter() - started) * 1000.0
 

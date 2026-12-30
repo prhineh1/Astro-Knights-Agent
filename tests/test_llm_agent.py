@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from http.client import BadStatusLine, IncompleteRead
 import io
 import json
 import os
@@ -149,6 +150,19 @@ class TestDecisionSchemaAndValidation(unittest.TestCase):
                 assert res.error is not None
                 self.assertTrue(res.error.startswith("illegal_action:"))
 
+        # Non-contiguous legal action numbers list sorted values instead of a misleading range.
+        non_contig = validate_decision_response(
+            '{"action_id": 2, "reasoning": "gap pick"}',
+            [1, 3],
+        )
+        self.assertTrue(non_contig.json_parse_ok)
+        self.assertTrue(non_contig.schema_valid)
+        self.assertFalse(non_contig.is_legal)
+        self.assertEqual(
+            non_contig.error,
+            "illegal_action: action_id 2 is not in legal actions (1, 3)",
+        )
+
 
 class TestLLMClients(unittest.TestCase):
     def test_mock_client_supports_strings_responses_callables_and_exhaustion(self) -> None:
@@ -246,6 +260,26 @@ class TestLLMClients(unittest.TestCase):
             self.assertEqual(local_client.api_key, "")
             self.assertEqual(local_client.model, "local-llm")
 
+        # Empty or whitespace-only optional numeric env vars are treated as unset.
+        with patch.dict(
+            os.environ,
+            {
+                "ASTRO_KNIGHTS_LLM_API_KEY": "ak-secret",
+                "ASTRO_KNIGHTS_LLM_MODEL": "test-model-1",
+                "ASTRO_KNIGHTS_LLM_TEMPERATURE": "   ",
+                "ASTRO_KNIGHTS_LLM_TIMEOUT": "",
+                "ASTRO_KNIGHTS_LLM_MAX_TOKENS": " \t ",
+            },
+            clear=True,
+        ):
+            ws_client = OpenAICompatibleLLMClient.from_env(
+                default_temperature=0.4,
+                default_timeout_s=12.0,
+            )
+            self.assertEqual(ws_client.temperature, 0.4)
+            self.assertEqual(ws_client.timeout_s, 12.0)
+            self.assertIsNone(ws_client.max_tokens)
+
     def test_openai_compatible_client_generate_and_errors(self) -> None:
         captured: dict[str, object] = {}
         raw_content = '  {"action_id": 1, "reasoning": "keep whitespace verbatim"}  '
@@ -330,15 +364,33 @@ class TestLLMClients(unittest.TestCase):
         with self.assertRaisesRegex(LLMClientError, "HTTP error 429.*rate limited"):
             err_client.generate("p", response_schema=schema)
 
-        # Network error handling.
-        def url_fail(req, timeout=None):  # type: ignore[no-untyped-def]
-            raise URLError("connection refused")
+        # Large HTTP error bodies are bounded and marked truncated.
+        oversized_body = b"x" * 6000
 
-        net_client = OpenAICompatibleLLMClient(model="m", api_key="k", urlopen_fn=url_fail)
-        with self.assertRaisesRegex(LLMClientError, "connection refused"):
-            net_client.generate("p", response_schema=schema)
+        def http_big_fail(req, timeout=None):  # type: ignore[no-untyped-def]
+            raise HTTPError(req.full_url, 502, "Bad Gateway", hdrs=None, fp=io.BytesIO(oversized_body))  # type: ignore[arg-type]
 
-        # Bad envelope handling.
+        big_err_client = OpenAICompatibleLLMClient(model="m", api_key="k", urlopen_fn=http_big_fail)
+        with self.assertRaises(LLMClientError) as ctx:
+            big_err_client.generate("p", response_schema=schema)
+        self.assertIn("... [truncated]", str(ctx.exception))
+        self.assertLess(len(str(ctx.exception)), 4300)
+
+        # Network and mid-stream HTTPException errors are wrapped in LLMClientError.
+        for exc_to_raise, pattern in (
+            (URLError("connection refused"), "connection refused"),
+            (IncompleteRead(b"partial"), "IncompleteRead"),
+            (BadStatusLine("garbage"), "garbage"),
+        ):
+            with self.subTest(exc=type(exc_to_raise).__name__):
+                def transport_fail(req, timeout=None, _exc=exc_to_raise):  # type: ignore[no-untyped-def]
+                    raise _exc
+
+                net_client = OpenAICompatibleLLMClient(model="m", api_key="k", urlopen_fn=transport_fail)
+                with self.assertRaisesRegex(LLMClientError, pattern):
+                    net_client.generate("p", response_schema=schema)
+
+        # Bad envelope handling (including refusal / finish_reason details).
         for bad_payload in (b"not-json", b"[]", b"{}", b'{"choices": [{"message": {}}]}'):
             with self.subTest(payload=bad_payload):
                 bad_client = OpenAICompatibleLLMClient(
@@ -349,15 +401,39 @@ class TestLLMClients(unittest.TestCase):
                 with self.assertRaises(LLMClientError):
                     bad_client.generate("p", response_schema=schema)
 
+        refusal_payload = json.dumps(
+            {
+                "choices": [
+                    {
+                        "finish_reason": "content_filter",
+                        "message": {"content": None, "refusal": "Policy refusal"},
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        refusal_client = OpenAICompatibleLLMClient(
+            model="m",
+            api_key="k",
+            urlopen_fn=lambda _req, timeout=None: _FakeHTTPResponse(refusal_payload),
+        )
+        with self.assertRaises(LLMClientError) as refusal_ctx:
+            refusal_client.generate("p", response_schema=schema)
+        self.assertIn("Policy refusal", str(refusal_ctx.exception))
+        self.assertIn("content_filter", str(refusal_ctx.exception))
+
     def test_openai_compatible_client_constructor_validation(self) -> None:
         with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="", api_key="k")
         with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="m", api_key="k", base_url="")
-        with self.assertRaises(ValueError):
-            OpenAICompatibleLLMClient(model="m", api_key="k", temperature=-0.1)
-        with self.assertRaises(ValueError):
-            OpenAICompatibleLLMClient(model="m", api_key="k", timeout_s=0)
+        for bad_temp in (-0.1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(temperature=bad_temp):
+                with self.assertRaises(ValueError):
+                    OpenAICompatibleLLMClient(model="m", api_key="k", temperature=bad_temp)
+        for bad_timeout in (0, -5.0, float("nan"), float("inf")):
+            with self.subTest(timeout_s=bad_timeout):
+                with self.assertRaises(ValueError):
+                    OpenAICompatibleLLMClient(model="m", api_key="k", timeout_s=bad_timeout)
         with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="m", api_key="k", max_tokens=0)
 
@@ -436,7 +512,7 @@ class TestLLMAgent(unittest.TestCase):
             ("malformed_json", "{broken", False, False, False),
             ("missing_field", '{"action_id": 1}', True, False, False),
             ("illegal_action_id", json.dumps({"action_id": illegal_num, "reasoning": "bad"}), True, True, False),
-            ("client_error", LLMClientError("transient timeout"), False, False, True),
+            ("client_error", LLMClientError("HTTP 502 from https://internal.example/v1: <html>secret</html>"), False, False, True),
         ]
 
         for label, bad_first, exp_parse_ok, exp_schema_ok, exp_client_err in cases:
@@ -457,8 +533,14 @@ class TestLLMAgent(unittest.TestCase):
                 chosen = agent.select_action(state, legal)
                 self.assertEqual(chosen, prompt.action_id_for_number(1))
                 self.assertEqual(len(client.calls), 2)
-                self.assertIn("Retry Feedback (attempt 2):", client.calls[1].prompt)
-                self.assertIn(f"1..{len(prompt.actions)}", client.calls[1].prompt)
+                if exp_client_err:
+                    # Resends base prompt unchanged so infrastructure error details never leak.
+                    self.assertEqual(client.calls[1].prompt, prompt.text)
+                    self.assertNotIn("internal.example", client.calls[1].prompt)
+                    self.assertNotIn("<html>secret</html>", client.calls[1].prompt)
+                else:
+                    self.assertIn("Retry Feedback (attempt 2):", client.calls[1].prompt)
+                    self.assertIn(f"1..{len(prompt.actions)}", client.calls[1].prompt)
 
                 trace = agent.traces[0]
                 self.assertEqual(trace.raw_output, "" if exp_client_err else bad_first)
@@ -471,7 +553,7 @@ class TestLLMAgent(unittest.TestCase):
                 self.assertEqual(trace.reasoning, f"recovered-{label}")
                 self.assertEqual(len(trace.attempts), 2)
                 self.assertTrue(trace.attempts[1].is_legal)
-                self.assertEqual(agent.pre_masking_illegal_action_rate, 1.0)
+                self.assertEqual(agent.pre_masking_illegal_action_rate, 0.0 if exp_client_err else 1.0)
 
                 if not exp_client_err:
                     self.assertEqual(trace.latency_ms, 50.0)
@@ -559,9 +641,10 @@ class TestLLMAgent(unittest.TestCase):
         summary = agent.telemetry_summary()
         self.assertEqual(summary.total_decisions, 5)
         self.assertEqual(summary.pre_masking_legal_count, 1)
-        self.assertEqual(summary.pre_masking_illegal_count, 4)
-        self.assertAlmostEqual(summary.pre_masking_illegal_rate, 0.8)
-        self.assertAlmostEqual(agent.pre_masking_illegal_action_rate, 0.8)
+        # Client errors are tracked separately so outages do not skew model illegal rate.
+        self.assertEqual(summary.pre_masking_illegal_count, 3)
+        self.assertAlmostEqual(summary.pre_masking_illegal_rate, 0.75)
+        self.assertAlmostEqual(agent.pre_masking_illegal_action_rate, 0.75)
         self.assertEqual(summary.json_parse_error_count, 1)
         self.assertEqual(summary.schema_invalid_count, 1)
         self.assertEqual(summary.illegal_action_id_count, 1)
@@ -573,7 +656,15 @@ class TestLLMAgent(unittest.TestCase):
         self.assertEqual(summary.total_completion_tokens, 13)
         self.assertEqual(summary.total_tokens, 43)
         self.assertGreater(summary.total_latency_ms, 0.0)
-        self.assertEqual(json.loads(json.dumps(summary.to_dict()))["pre_masking_illegal_rate"], 0.8)
+        self.assertEqual(json.loads(json.dumps(summary.to_dict()))["pre_masking_illegal_rate"], 0.75)
+
+        # When all decisions are client errors, model-only illegal rate is 0.0 (no ZeroDivisionError).
+        err_only_agent = LLMAgent(MockLLMClient([LLMClientError("down")]), max_retries=0)
+        err_only_agent.select_action(state, legal)
+        err_only_summary = err_only_agent.telemetry_summary()
+        self.assertEqual(err_only_summary.client_error_count, 1)
+        self.assertEqual(err_only_summary.pre_masking_illegal_count, 0)
+        self.assertEqual(err_only_summary.pre_masking_illegal_rate, 0.0)
 
         agent.reset_traces()
         self.assertEqual(agent.traces, ())
@@ -650,6 +741,21 @@ class TestLLMAgent(unittest.TestCase):
             summary.pre_masking_illegal_rate,
             injected_faults / adv_run.agent_decisions,
         )
+
+        # 3. Persistent invalid outputs exhausting retries verify full-game fallback completion.
+        broken_client = MockLLMClient(["not json"], default_latency_ms=1.0, cycle=True)
+        fallback_agent = LLMAgent(broken_client, name="fallback-llm", max_retries=0)
+        fallback_run = adapter.run_game(fallback_agent, seed=3)
+
+        self.assertFalse(fallback_run.stalled)
+        self.assertNotEqual(fallback_run.outcome, GameOutcome.IN_PROGRESS)
+        self.assertEqual(fallback_run.final_state.phase, TurnPhase.GAME_OVER)
+        fb_summary = fallback_agent.telemetry_summary()
+        self.assertGreater(fb_summary.total_decisions, 0)
+        self.assertEqual(fb_summary.total_decisions, fallback_run.agent_decisions)
+        self.assertEqual(fb_summary.fallback_count, fallback_run.agent_decisions)
+        self.assertEqual(fb_summary.pre_masking_illegal_count, fallback_run.agent_decisions)
+        self.assertEqual(fb_summary.pre_masking_illegal_rate, 1.0)
 
     def test_invalid_agent_configuration_and_empty_actions(self) -> None:
         client = MockLLMClient([])

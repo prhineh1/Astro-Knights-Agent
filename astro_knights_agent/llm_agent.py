@@ -127,6 +127,17 @@ def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _format_legal_numbers(legal_numbers: Sequence[int] | set[int]) -> str:
+    if not legal_numbers:
+        return "empty"
+    unique_sorted = sorted(set(legal_numbers))
+    min_num = unique_sorted[0]
+    max_num = unique_sorted[-1]
+    if len(unique_sorted) == max_num - min_num + 1:
+        return f"{min_num}..{max_num}"
+    return ", ".join(str(num) for num in unique_sorted)
+
+
 def validate_decision_response(
     raw_text: str,
     legal_action_numbers: Sequence[int] | set[int],
@@ -217,9 +228,7 @@ def validate_decision_response(
         )
 
     if raw_action not in legal_set:
-        min_num = min(legal_set) if legal_set else None
-        max_num = max(legal_set) if legal_set else None
-        range_hint = f"{min_num}..{max_num}" if min_num is not None else "empty"
+        range_hint = _format_legal_numbers(legal_set)
         return ValidationResult(
             json_parse_ok=True,
             schema_valid=True,
@@ -343,7 +352,12 @@ class DecisionTrace:
 
 @dataclass(frozen=True, slots=True)
 class TelemetrySummary:
-    """Aggregate pre-masking legality, retry, fallback, and latency metrics."""
+    """Aggregate pre-masking legality, retry, fallback, and latency metrics.
+
+    Initial transport/API failures are tracked separately in ``client_error_count``
+    and excluded from ``pre_masking_illegal_count`` and
+    ``pre_masking_illegal_rate`` so outages do not inflate model error rates.
+    """
 
     total_decisions: int
     pre_masking_legal_count: int
@@ -454,11 +468,13 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
     for trace in traces:
         if trace.pre_masking_legal:
             legal_count += 1
+        elif trace.initial_client_error:
+            client_err_count += 1
+            if not trace.used_fallback and trace.retry_count > 0:
+                retry_recovered += 1
         else:
             illegal_count += 1
-            if trace.initial_client_error:
-                client_err_count += 1
-            elif not trace.json_parse_ok:
+            if not trace.json_parse_ok:
                 json_err_count += 1
             elif not trace.schema_valid:
                 schema_err_count += 1
@@ -481,11 +497,14 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
             if trace.token_usage.total_tokens is not None:
                 total_tokens += trace.token_usage.total_tokens
 
+    model_decisions = total - client_err_count
+    illegal_rate = (illegal_count / model_decisions) if model_decisions > 0 else 0.0
+
     return TelemetrySummary(
         total_decisions=total,
         pre_masking_legal_count=legal_count,
         pre_masking_illegal_count=illegal_count,
-        pre_masking_illegal_rate=illegal_count / total,
+        pre_masking_illegal_rate=illegal_rate,
         json_parse_error_count=json_err_count,
         schema_invalid_count=schema_err_count,
         illegal_action_id_count=illegal_id_count,
@@ -508,26 +527,18 @@ def _format_retry_prompt(
     legal_numbers: Sequence[int],
     max_echo_chars: int = 500,
 ) -> str:
-    min_num = min(legal_numbers)
-    max_num = max(legal_numbers)
+    range_hint = _format_legal_numbers(legal_numbers)
     preview = last_attempt.raw_output
     if len(preview) > max_echo_chars:
         preview = preview[:max_echo_chars] + "... [truncated]"
-    if last_attempt.client_error:
-        feedback = (
-            f"Previous attempt failed due to an API error ({last_attempt.error}).\n"
-            f"Respond with ONLY a valid JSON object matching "
-            f'{{"action_id": <integer {min_num}..{max_num}>, "reasoning": "<string>"}}.'
-        )
-    else:
-        feedback = (
-            f"Your previous response was invalid and rejected before execution.\n"
-            f"Error: {last_attempt.error}\n"
-            f"Previous raw response: {preview!r}\n"
-            f"You MUST respond with ONLY a single JSON object matching "
-            f'{{"action_id": <integer {min_num}..{max_num}>, "reasoning": "<string>"}} '
-            f"with no extra fields and no surrounding text."
-        )
+    feedback = (
+        f"Your previous response was invalid and rejected before execution.\n"
+        f"Error: {last_attempt.error}\n"
+        f"Previous raw response: {preview!r}\n"
+        f"You MUST respond with ONLY a single JSON object matching "
+        f'{{"action_id": <integer {range_hint}>, "reasoning": "<string>"}} '
+        f"with no extra fields and no surrounding text."
+    )
     return f"{base_prompt}\n\nRetry Feedback (attempt {last_attempt.attempt_index + 2}):\n{feedback}"
 
 
@@ -568,7 +579,7 @@ class LLMAgent:
 
     @property
     def pre_masking_illegal_action_rate(self) -> float:
-        """Fraction of decisions whose initial raw output was not legal."""
+        """Fraction of model-answered decisions whose initial raw output was not legal."""
         return summarize_traces(self._traces).pre_masking_illegal_rate
 
     def reset_traces(self) -> None:
@@ -661,11 +672,16 @@ class LLMAgent:
                 accepted = attempt
                 break
             if attempt_index < self._max_retries:
-                current_prompt = _format_retry_prompt(
-                    prompt.text,
-                    last_attempt=attempt,
-                    legal_numbers=legal_numbers,
-                )
+                if attempt.client_error:
+                    # Resend base prompt unchanged on transport errors to avoid
+                    # leaking endpoint/HTTP details and to preserve prompt caching.
+                    current_prompt = prompt.text
+                else:
+                    current_prompt = _format_retry_prompt(
+                        prompt.text,
+                        last_attempt=attempt,
+                        legal_numbers=legal_numbers,
+                    )
 
         initial = attempts[0]
         retry_count = len(attempts) - 1
