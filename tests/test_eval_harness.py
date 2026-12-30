@@ -615,14 +615,34 @@ class TestEvalHarnessExecution(unittest.TestCase):
         assert res.summary.llm_telemetry is not None
         self.assertEqual(res.summary.llm_telemetry.truncated_count, 1)
         self.assertEqual(res.summary.llm_telemetry.json_parse_error_count, 1)
+        self.assertEqual(res.summary.llm_telemetry.fence_recovered_count, 1)
         self.assertEqual(res.summary.llm_telemetry.client_error_count, 0)
         self.assertEqual(res.summary.llm_telemetry.total_reasoning_tokens, 115)
+        self.assertAlmostEqual(res.summary.truncated_rate or 0.0, 0.5)
+        self.assertAlmostEqual(
+            (res.summary.json_parse_error_rate or 0.0)
+            + (res.summary.schema_error_rate or 0.0)
+            + (res.summary.illegal_action_id_rate or 0.0)
+            + (res.summary.truncated_rate or 0.0),
+            res.summary.pre_masking_illegal_rate or 0.0,
+        )
+        self.assertEqual(res.games[0].fence_recovered_count, 1)
+
+        # Reconstructing EvalSummary solely from GameEvalRecord preserves truncated_rate
+        # and fence_recovered_count.
+        game_only_summary = summarize_eval_results(res.games)
+        assert game_only_summary.llm_telemetry is not None
+        self.assertAlmostEqual(game_only_summary.truncated_rate or 0.0, 0.5)
+        self.assertEqual(game_only_summary.llm_telemetry.truncated_count, 1)
+        self.assertEqual(game_only_summary.llm_telemetry.fence_recovered_count, 1)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = write_eval_artifacts([res], tmpdir)
             summary_json = json.loads(paths["summary"].read_text(encoding="utf-8"))
+            self.assertAlmostEqual(summary_json["agents"][0]["truncated_rate"], 0.5)
             telemetry = summary_json["agents"][0]["llm_telemetry"]
             self.assertEqual(telemetry["truncated_count"], 1)
+            self.assertEqual(telemetry["fence_recovered_count"], 1)
             self.assertEqual(telemetry["total_reasoning_tokens"], 115)
             turn_rows = [
                 json.loads(line)
@@ -740,6 +760,9 @@ class TestRunEvalCLI(unittest.TestCase):
             ["--agent", "heuristic", "--max-discard-cards", "0"],
             ["--agent", "llm", "--model", "m", "--extra-body", "not-json"],
             ["--agent", "llm", "--model", "m", "--extra-body", "[1,2]"],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"top_p": NaN}'],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"stream": true}'],
+            ["--agent", "llm", "--model", "m", "--extra-body", '{"messages": []}'],
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
@@ -755,6 +778,80 @@ class TestRunEvalCLI(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 run_eval.main(["--agent", "llm", "--response-format", "xml"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_cli_records_resolved_llm_env_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(
+                "os.environ",
+                {
+                    "ASTRO_KNIGHTS_LLM_API_KEY": "k",
+                    "ASTRO_KNIGHTS_LLM_MODEL": "env-thinker",
+                    "ASTRO_KNIGHTS_LLM_TEMPERATURE": "none",
+                    "ASTRO_KNIGHTS_LLM_RESPONSE_FORMAT": "none",
+                    "ASTRO_KNIGHTS_LLM_EXTRA_BODY": '{"reasoning_effort": "high"}',
+                },
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    return_value=LLMResponse(
+                        raw_text='{"action_id": 1, "reasoning": "ok"}',
+                        latency_ms=1.0,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "2",
+                                "--output-dir",
+                                tmpdir,
+                            ]
+                        )
+            self.assertEqual(code, 0)
+            summary = json.loads((Path(tmpdir) / "summary.json").read_text(encoding="utf-8"))
+            meta = summary["agents"][0]["metadata"]
+            self.assertTrue(meta["omit_temperature"])
+            self.assertEqual(meta["response_format"], "none")
+            self.assertEqual(meta["extra_body"], {"reasoning_effort": "high"})
+
+        # Default LLM run logs effective response_format="json_schema" rather than null.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.dict(
+                "os.environ",
+                {"ASTRO_KNIGHTS_LLM_API_KEY": "k", "ASTRO_KNIGHTS_LLM_MODEL": "default-m"},
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    return_value=LLMResponse(
+                        raw_text='{"action_id": 1, "reasoning": "ok"}',
+                        latency_ms=1.0,
+                    ),
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "2",
+                                "--output-dir",
+                                tmpdir,
+                            ]
+                        )
+            self.assertEqual(code, 0)
+            summary = json.loads((Path(tmpdir) / "summary.json").read_text(encoding="utf-8"))
+            meta = summary["agents"][0]["metadata"]
+            self.assertFalse(meta["omit_temperature"])
+            self.assertEqual(meta["response_format"], "json_schema")
+            self.assertIsNone(meta["extra_body"])
 
     def test_build_agent_factory_reasoning_payload_options(self) -> None:
         mock_client = MockLLMClient([])

@@ -439,7 +439,22 @@ class TestLLMClients(unittest.TestCase):
         with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="m", api_key="k", response_format="xml")
         with self.assertRaises(ValueError):
+            OpenAICompatibleLLMClient(model="m", api_key="k", response_format=None)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
             OpenAICompatibleLLMClient(model="m", api_key="k", extra_body=["not-a-dict"])  # type: ignore[arg-type]
+        for bad_extra in (
+            {1: "non-string-key"},
+            {"top_p": float("nan")},
+            {"presence_penalty": float("inf")},
+            {"bad_obj": object()},
+            {"bad_set": {1, 2}},
+            {"messages": []},
+            {"stream": True},
+            {"model": "other-model"},
+        ):
+            with self.subTest(extra_body=bad_extra):
+                with self.assertRaises(ValueError):
+                    OpenAICompatibleLLMClient(model="m", api_key="k", extra_body=bad_extra)  # type: ignore[arg-type]
 
     def test_openai_compatible_client_reasoning_fields_and_truncation(self) -> None:
         schema = build_decision_schema([1, 2])
@@ -616,8 +631,17 @@ class TestLLMClients(unittest.TestCase):
             self.assertEqual(env_client.response_format, "json_object")
             self.assertEqual(env_client.extra_body, {"reasoning_effort": "high"})
 
-        # Invalid ASTRO_KNIGHTS_LLM_EXTRA_BODY fails loudly.
-        for bad_json in ("not-json", "[1, 2]", '"str"'):
+        # Invalid ASTRO_KNIGHTS_LLM_EXTRA_BODY fails loudly (including NaN/Infinity and reserved keys).
+        for bad_json in (
+            "not-json",
+            "[1, 2]",
+            '"str"',
+            '{"top_p": NaN}',
+            '{"top_p": Infinity}',
+            '{"stream": true}',
+            '{"messages": []}',
+            '{"model": "override"}',
+        ):
             with self.subTest(extra_body=bad_json):
                 with patch.dict(
                     os.environ,
@@ -969,9 +993,13 @@ class TestLLMAgent(unittest.TestCase):
         prompt = serialize_decision_prompt(state, legal)
 
         # Decision 1: truncated with empty content -> retried with truncation feedback -> succeeds.
-        # Decision 2: truncated with partial content -> max_retries exhausted? No, use 1 retry:
-        #             actually test partial truncation recovering on retry too.
-        # Decision 3: finish_reason="length" with complete valid legal JSON counts as legal.
+        # Decision 2: truncated with partial content -> retried with truncation feedback -> succeeds.
+        # Decision 3: finish_reason="length" with complete valid legal JSON counts as legal and not truncated.
+        # Decision 4: finish_reason="length" with complete-but-illegal JSON is classified as illegal_action
+        #             (not truncated) and retried with the legality error feedback.
+        # Decision 5: finish_reason="length" with complete-but-schema-invalid JSON is classified as
+        #             schema_invalid (not truncated) and retried with the schema error feedback.
+        illegal_num = len(prompt.actions) + 5
         client = MockLLMClient(
             [
                 LLMResponse(
@@ -1008,10 +1036,30 @@ class TestLLMAgent(unittest.TestCase):
                     finish_reason="length",
                     reasoning_content="Finished just in time",
                 ),
+                LLMResponse(
+                    raw_text=json.dumps({"action_id": illegal_num, "reasoning": "oob at length"}),
+                    latency_ms=20.0,
+                    finish_reason="length",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "fixed illegal"}',
+                    latency_ms=15.0,
+                    finish_reason="stop",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1}',
+                    latency_ms=18.0,
+                    finish_reason="length",
+                ),
+                LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "fixed schema"}',
+                    latency_ms=14.0,
+                    finish_reason="stop",
+                ),
             ]
         )
         agent = LLMAgent(client, max_retries=1)
-        for _ in range(3):
+        for _ in range(5):
             chosen = agent.select_action(state, legal)
             self.assertEqual(chosen, prompt.action_id_for_number(1))
 
@@ -1019,6 +1067,12 @@ class TestLLMAgent(unittest.TestCase):
         self.assertIn("truncated at the token limit", client.calls[1].prompt)
         self.assertIn("Keep your reasoning concise", client.calls[1].prompt)
         self.assertIn("truncated at the token limit", client.calls[3].prompt)
+        # Retry feedback preserves actual illegal_action / schema_invalid errors
+        # when JSON completed right on finish_reason="length".
+        self.assertNotIn("truncated at the token limit", client.calls[6].prompt)
+        self.assertIn("illegal_action:", client.calls[6].prompt)
+        self.assertNotIn("truncated at the token limit", client.calls[8].prompt)
+        self.assertIn("schema_invalid:", client.calls[8].prompt)
 
         t0 = agent.traces[0]
         self.assertTrue(t0.initial_truncated)
@@ -1040,19 +1094,35 @@ class TestLLMAgent(unittest.TestCase):
 
         t2 = agent.traces[2]
         self.assertTrue(t2.pre_masking_legal)
-        self.assertTrue(t2.initial_truncated)
+        self.assertFalse(t2.initial_truncated)
         self.assertEqual(t2.finish_reason, "length")
 
+        t3 = agent.traces[3]
+        self.assertTrue(t3.json_parse_ok)
+        self.assertTrue(t3.schema_valid)
+        self.assertFalse(t3.pre_masking_legal)
+        self.assertFalse(t3.initial_truncated)
+        self.assertEqual(t3.finish_reason, "length")
+
+        t4 = agent.traces[4]
+        self.assertTrue(t4.json_parse_ok)
+        self.assertFalse(t4.schema_valid)
+        self.assertFalse(t4.pre_masking_legal)
+        self.assertFalse(t4.initial_truncated)
+        self.assertEqual(t4.finish_reason, "length")
+
         summary = agent.telemetry_summary()
-        self.assertEqual(summary.total_decisions, 3)
+        self.assertEqual(summary.total_decisions, 5)
         self.assertEqual(summary.pre_masking_legal_count, 1)
-        self.assertEqual(summary.pre_masking_illegal_count, 2)
+        self.assertEqual(summary.pre_masking_illegal_count, 4)
         self.assertEqual(summary.truncated_count, 2)
         self.assertEqual(summary.json_parse_error_count, 0)
+        self.assertEqual(summary.schema_invalid_count, 1)
+        self.assertEqual(summary.illegal_action_id_count, 1)
         self.assertEqual(summary.client_error_count, 0)
-        self.assertEqual(summary.retry_recovered_count, 2)
+        self.assertEqual(summary.retry_recovered_count, 4)
         self.assertEqual(summary.total_reasoning_tokens, 380)
-        self.assertAlmostEqual(summary.pre_masking_illegal_rate, 2 / 3)
+        self.assertAlmostEqual(summary.pre_masking_illegal_rate, 4 / 5)
 
     def test_strip_markdown_fences_opt_in_preserves_strict_telemetry(self) -> None:
         state = _advance_to_player_main(seed=23)
@@ -1104,6 +1174,7 @@ class TestLLMAgent(unittest.TestCase):
         summary = optin_agent.telemetry_summary()
         self.assertEqual(summary.pre_masking_illegal_count, 1)
         self.assertEqual(summary.json_parse_error_count, 1)
+        self.assertEqual(summary.fence_recovered_count, 1)
         self.assertEqual(summary.retry_recovered_count, 0)
         self.assertEqual(summary.fallback_count, 0)
 
@@ -1114,6 +1185,7 @@ class TestLLMAgent(unittest.TestCase):
         py_agent.select_action(state, legal)
         self.assertFalse(py_agent.traces[0].fence_recovered)
         self.assertTrue(py_agent.traces[0].used_fallback)
+        self.assertEqual(py_agent.telemetry_summary().fence_recovered_count, 0)
 
 
 if __name__ == "__main__":

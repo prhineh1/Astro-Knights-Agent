@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import copy
 import sys
 
 from astro_knights_agent import (
+    LLMAgent,
     SEED_SUITE_VERSION,
     SEED_SUITES,
     SUPPORTED_RESPONSE_FORMATS,
@@ -258,27 +260,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         parsed_extra_body = parse_extra_body_json(args.extra_body)
+        resolved_omit_temperature = args.omit_temperature
+        resolved_response_format = args.response_format
+        resolved_extra_body = parsed_extra_body
 
         agent_specs = []
         for agent_name in agent_names:
-            agent_specs.append(
-                build_agent_factory(
-                    agent_name,
-                    model=args.model,
-                    base_url=args.base_url,
-                    temperature=args.temperature,
-                    omit_temperature=args.omit_temperature,
-                    timeout_s=args.timeout,
-                    max_tokens=args.max_tokens,
-                    response_format=args.response_format,
-                    extra_body=parsed_extra_body,
-                    max_retries=args.max_retries,
-                    include_card_context=not args.no_card_context,
-                    max_discard_cards=args.max_discard_cards,
-                    strip_markdown_fences=args.strip_markdown_fences,
-                    allow_empty_api_key=args.allow_empty_api_key,
-                )
+            spec = build_agent_factory(
+                agent_name,
+                model=args.model,
+                base_url=args.base_url,
+                temperature=args.temperature,
+                omit_temperature=args.omit_temperature,
+                timeout_s=args.timeout,
+                max_tokens=args.max_tokens,
+                response_format=args.response_format,
+                extra_body=parsed_extra_body,
+                max_retries=args.max_retries,
+                include_card_context=not args.no_card_context,
+                max_discard_cards=args.max_discard_cards,
+                strip_markdown_fences=args.strip_markdown_fences,
+                allow_empty_api_key=args.allow_empty_api_key,
             )
+            agent_specs.append(spec)
+            if agent_name == "llm":
+                sample_agent = spec[1](0)
+                if isinstance(sample_agent, LLMAgent):
+                    llm_client = sample_agent.client
+                    if hasattr(llm_client, "temperature"):
+                        resolved_omit_temperature = llm_client.temperature is None
+                    if hasattr(llm_client, "response_format"):
+                        resolved_response_format = llm_client.response_format
+                    if hasattr(llm_client, "extra_body"):
+                        resolved_extra_body = (
+                            copy.deepcopy(llm_client.extra_body)
+                            if llm_client.extra_body
+                            else None
+                        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -289,9 +307,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_retries": args.max_retries,
         "max_steps": args.max_steps,
         "verify_invariants": not args.no_verify_invariants,
-        "omit_temperature": args.omit_temperature,
-        "response_format": args.response_format,
-        "extra_body": parsed_extra_body,
+        "omit_temperature": resolved_omit_temperature,
+        "response_format": resolved_response_format,
+        "extra_body": resolved_extra_body,
         "strip_markdown_fences": args.strip_markdown_fences,
     }
 

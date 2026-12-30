@@ -293,6 +293,7 @@ class GameEvalRecord:
     fallback_count: int
     token_usage: TokenUsage | None = None
     truncated_count: int = 0
+    fence_recovered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -324,6 +325,7 @@ class GameEvalRecord:
             "schema_invalid_count": self.schema_invalid_count,
             "illegal_action_id_count": self.illegal_action_id_count,
             "truncated_count": self.truncated_count,
+            "fence_recovered_count": self.fence_recovered_count,
             "client_error_count": self.client_error_count,
             "retried_decisions": self.retried_decisions,
             "total_retries": self.total_retries,
@@ -375,6 +377,7 @@ class EvalSummary:
     failure_details: tuple[dict[str, Any], ...]
     model: str | None = None
     metadata: dict[str, Any] | None = None
+    truncated_rate: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -402,6 +405,7 @@ class EvalSummary:
             "json_parse_error_rate": self.json_parse_error_rate,
             "schema_error_rate": self.schema_error_rate,
             "illegal_action_id_rate": self.illegal_action_id_rate,
+            "truncated_rate": self.truncated_rate,
             "client_error_count": self.client_error_count,
             "retry_rate": self.retry_rate,
             "fallback_rate": self.fallback_rate,
@@ -499,6 +503,7 @@ def summarize_eval_results(
     json_parse_error_rate: float | None = None
     schema_error_rate: float | None = None
     illegal_action_id_rate: float | None = None
+    truncated_rate: float | None = None
     client_error_count = 0
     retry_rate: float | None = None
     fallback_rate: float | None = None
@@ -523,6 +528,11 @@ def summarize_eval_results(
                 if model_decisions > 0
                 else 0.0
             )
+            truncated_rate = (
+                llm_telemetry.truncated_count / model_decisions
+                if model_decisions > 0
+                else 0.0
+            )
             client_error_count = llm_telemetry.client_error_count
             retried_decisions = sum(1 for t in llm_traces if t.retry_count > 0)
             retry_rate = (
@@ -542,6 +552,7 @@ def summarize_eval_results(
             schema_err_sum = sum(g.schema_invalid_count for g in games)
             illegal_id_sum = sum(g.illegal_action_id_count for g in games)
             truncated_sum = sum(g.truncated_count for g in games)
+            fence_recovered_sum = sum(g.fence_recovered_count for g in games)
             client_error_count = sum(g.client_error_count for g in games)
             retried_sum = sum(g.retried_decisions for g in games)
             total_retries = sum(g.total_retries for g in games)
@@ -563,6 +574,9 @@ def summarize_eval_results(
             )
             illegal_action_id_rate = (
                 illegal_id_sum / model_decisions if model_decisions > 0 else 0.0
+            )
+            truncated_rate = (
+                truncated_sum / model_decisions if model_decisions > 0 else 0.0
             )
             retry_rate = retried_sum / total_decisions if total_decisions > 0 else 0.0
             fallback_rate = fallback_sum / total_decisions if total_decisions > 0 else 0.0
@@ -601,6 +615,7 @@ def summarize_eval_results(
                     if agg_usage is not None and agg_usage.reasoning_tokens is not None
                     else 0
                 ),
+                fence_recovered_count=fence_recovered_sum,
             )
 
     total_latency_ms = sum(g.decision_latency_ms_total for g in games)
@@ -646,6 +661,7 @@ def summarize_eval_results(
         json_parse_error_rate=json_parse_error_rate,
         schema_error_rate=schema_error_rate,
         illegal_action_id_rate=illegal_action_id_rate,
+        truncated_rate=truncated_rate,
         client_error_count=client_error_count,
         retry_rate=retry_rate,
         fallback_rate=fallback_rate,
@@ -921,6 +937,9 @@ def _run_single_game(
         fallback_count=llm_summary.fallback_count if llm_summary is not None else 0,
         token_usage=token_usage,
         truncated_count=llm_summary.truncated_count if llm_summary is not None else 0,
+        fence_recovered_count=(
+            llm_summary.fence_recovered_count if llm_summary is not None else 0
+        ),
     )
     return game_record, turn_records, game_llm_traces
 

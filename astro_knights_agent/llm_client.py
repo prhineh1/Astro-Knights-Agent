@@ -28,6 +28,32 @@ _MAX_ERROR_BODY_BYTES = 4096
 
 SUPPORTED_RESPONSE_FORMATS: tuple[str, ...] = ("json_schema", "json_object", "none")
 
+_RESERVED_EXTRA_BODY_KEYS: frozenset[str] = frozenset({"model", "messages", "stream"})
+
+
+def _reject_non_standard_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is not permitted.")
+
+
+def _validate_extra_body(extra_body: dict[str, Any]) -> None:
+    if not isinstance(extra_body, dict):
+        raise ValueError(
+            f"extra_body must be a dict or None, got {type(extra_body).__name__}."
+        )
+    if not all(isinstance(k, str) for k in extra_body):
+        raise ValueError("extra_body keys must be strings.")
+    reserved = sorted(_RESERVED_EXTRA_BODY_KEYS & extra_body.keys())
+    if reserved:
+        raise ValueError(
+            f"extra_body cannot override reserved key(s): {', '.join(reserved)}."
+        )
+    try:
+        json.dumps(extra_body, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"extra_body must be strictly JSON-serializable: {exc}"
+        ) from exc
+
 
 class LLMClientError(RuntimeError):
     """Raised when an LLM client call fails (network, HTTP, or bad envelope)."""
@@ -243,13 +269,14 @@ def parse_extra_body_json(raw_value: str | None) -> dict[str, Any] | None:
     if not text:
         return None
     try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(text, parse_constant=_reject_non_standard_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"extra_body must be valid JSON object: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError(
             f"extra_body must be a JSON object, got {type(parsed).__name__}."
         )
+    _validate_extra_body(parsed)
     return parsed
 
 
@@ -370,16 +397,19 @@ class OpenAICompatibleLLMClient:
             )
         if max_tokens is not None and max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive or None, got {max_tokens}")
+        if not isinstance(response_format, str):
+            raise ValueError(
+                f"response_format must be a string ({', '.join(SUPPORTED_RESPONSE_FORMATS)}), "
+                f"got {type(response_format).__name__}."
+            )
         normalized_format = response_format.strip().lower()
         if normalized_format not in SUPPORTED_RESPONSE_FORMATS:
             raise ValueError(
                 f"response_format must be one of {', '.join(SUPPORTED_RESPONSE_FORMATS)}, "
                 f"got {response_format!r}"
             )
-        if extra_body is not None and not isinstance(extra_body, dict):
-            raise ValueError(
-                f"extra_body must be a dict or None, got {type(extra_body).__name__}."
-            )
+        if extra_body is not None:
+            _validate_extra_body(extra_body)
 
         self.model = model.strip()
         self.api_key = api_key

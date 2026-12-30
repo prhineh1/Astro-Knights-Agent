@@ -403,6 +403,7 @@ class TelemetrySummary:
     total_tokens: int
     truncated_count: int = 0
     total_reasoning_tokens: int = 0
+    fence_recovered_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -414,6 +415,7 @@ class TelemetrySummary:
             "schema_invalid_count": self.schema_invalid_count,
             "illegal_action_id_count": self.illegal_action_id_count,
             "truncated_count": self.truncated_count,
+            "fence_recovered_count": self.fence_recovered_count,
             "client_error_count": self.client_error_count,
             "retry_recovered_count": self.retry_recovered_count,
             "fallback_count": self.fallback_count,
@@ -450,6 +452,7 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
             total_tokens=0,
             truncated_count=0,
             total_reasoning_tokens=0,
+            fence_recovered_count=0,
         )
 
     legal_count = 0
@@ -458,6 +461,7 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
     schema_err_count = 0
     illegal_id_count = 0
     truncated_count = 0
+    fence_recovered_count = 0
     client_err_count = 0
     retry_recovered = 0
     fallback_count = 0
@@ -489,6 +493,8 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
             if not trace.used_fallback and trace.retry_count > 0:
                 retry_recovered += 1
 
+        if trace.fence_recovered:
+            fence_recovered_count += 1
         if trace.used_fallback:
             fallback_count += 1
         total_retries += trace.retry_count
@@ -526,6 +532,7 @@ def summarize_traces(traces: Sequence[DecisionTrace]) -> TelemetrySummary:
         total_tokens=total_tokens,
         truncated_count=truncated_count,
         total_reasoning_tokens=total_reasoning_tokens,
+        fence_recovered_count=fence_recovered_count,
     )
 
 
@@ -599,6 +606,11 @@ class LLMAgent:
         self._traces: list[DecisionTrace] = []
 
     @property
+    def client(self) -> LLMClient:
+        """Return the underlying ``LLMClient`` instance."""
+        return self._client
+
+    @property
     def traces(self) -> tuple[DecisionTrace, ...]:
         """Immutable snapshot of all recorded ``DecisionTrace`` entries."""
         return tuple(self._traces)
@@ -655,10 +667,10 @@ class LLMAgent:
                 None,
             )
 
-        truncated = response.finish_reason == "length"
         validation = validate_decision_response(response.raw_text, legal_numbers)
+        truncated = response.finish_reason == "length" and not validation.json_parse_ok
         error = validation.error
-        if truncated and not validation.is_legal:
+        if truncated:
             if not response.raw_text.strip():
                 error = (
                     "truncated: response hit token limit (finish_reason='length') "
