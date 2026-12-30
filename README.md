@@ -47,5 +47,48 @@ Run fixed-seed evaluation benchmarks:
 python scripts/run_eval.py --agent random,heuristic --seed-set dev --output-dir runs/dev-baselines
 
 # Evaluate an OpenAI-compatible LLM agent against baselines on held-out eval seeds
+export OPENAI_API_KEY="sk-..."
 python scripts/run_eval.py --agent random,heuristic,llm --model gpt-4o-mini --seed-set eval --output-dir runs/eval-gpt4o-mini
+
+# Evaluate a local OpenAI-compatible endpoint (e.g. Ollama or vLLM) without an API key
+python scripts/run_eval.py --agent llm --base-url http://localhost:11434/v1 \
+  --model llama3.1 --allow-empty-api-key --seed-set smoke
 ```
+
+## CLI Arguments (`scripts/run_eval.py`)
+
+| Flag | Type / Values | Default | Description |
+| --- | --- | --- | --- |
+| `--agent` | `random`, `heuristic`, `llm` | `random,heuristic` | Agent(s) to evaluate. Repeatable or comma-separated (e.g. `--agent random --agent llm` or `--agent random,llm`). Duplicates are ignored. |
+| `--seed-set` | `dev`, `eval`, `smoke` | `dev` | Named fixed seed suite (`v1`): `smoke` (5 seeds: `101–105`), `dev` (20 seeds: `101–120`), `eval` (50 seeds: `1001–1050`, disjoint from `dev`). Mutually exclusive with `--seeds`. |
+| `--seeds` | comma-separated `int` | — | Explicit integer RNG seeds (e.g. `0,1,2,3`). Reports seed set label as `custom`. Mutually exclusive with `--seed-set`. |
+| `--model` | `str` | env / required for `llm` | Model name for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_MODEL` and `OPENAI_MODEL`. |
+| `--base-url` | `str` | env / `https://api.openai.com/v1` | OpenAI-compatible base URL for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_BASE_URL` and `OPENAI_BASE_URL`. |
+| `--temperature` | `float` (`>= 0`) | env / `0.0` | Sampling temperature for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_TEMPERATURE`. |
+| `--timeout` | `float` (`> 0`) | env / `60.0` | HTTP request timeout in seconds for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_TIMEOUT`. |
+| `--max-tokens` | `int` (`> 0`) | env / unset | Optional `max_tokens` limit for `--agent llm`. Overrides `ASTRO_KNIGHTS_LLM_MAX_TOKENS`. |
+| `--max-retries` | `int` (`>= 0`) | `2` | Maximum corrective retries per decision for `--agent llm` before falling back to a safe legal action. |
+| `--no-card-context` | flag | `False` | Disable verbatim card-text and rules RAG injection for `--agent llm` (ablation mode). |
+| `--max-discard-cards` | `int` (`>= 1`) | unset | Optional cap on discard-pile entries included in the serialized prompt. |
+| `--allow-empty-api-key` | flag | `False` | Allow an empty API key for local OpenAI-compatible endpoints (e.g. Ollama, vLLM). |
+| `--output-dir` | path | unset | Directory to write `summary.json`, `games.jsonl`, and `turns.jsonl`. |
+| `--max-steps` | `int` (`>= 0`) | `1000` | Maximum engine steps per game before marking it stalled. |
+| `--no-verify-invariants` | flag | `False` | Skip per-step `check_state_invariants` and state immutability assertions. |
+
+## Environment Variables
+
+Used by `--agent llm` in `scripts/run_eval.py` (via `build_agent_factory()`) and by `OpenAICompatibleLLMClient.from_env()`:
+
+| Variable | Fallback Variable | Type / Default | Description |
+| --- | --- | --- | --- |
+| `ASTRO_KNIGHTS_LLM_API_KEY` | `OPENAI_API_KEY` | `str` / required\* | Bearer API key sent in `Authorization: Bearer ...`. There is no CLI flag for setting an API key. |
+| `ASTRO_KNIGHTS_LLM_BASE_URL` | `OPENAI_BASE_URL` | `str` / `https://api.openai.com/v1` | Base URL for the OpenAI-compatible endpoint. Requests are sent to `{base_url}/chat/completions`. |
+| `ASTRO_KNIGHTS_LLM_MODEL` | `OPENAI_MODEL` | `str` / required† | Model identifier sent in the request payload. |
+| `ASTRO_KNIGHTS_LLM_TEMPERATURE` | — | `float` / `0.0` | Sampling temperature (must be finite and `>= 0`). |
+| `ASTRO_KNIGHTS_LLM_TIMEOUT` | — | `float` / `60.0` | HTTP request timeout in seconds (must be finite and `> 0`). |
+| `ASTRO_KNIGHTS_LLM_MAX_TOKENS` | — | `int` / unset | Optional `max_tokens` limit (must be `> 0` when set); omitted from the payload if unset. |
+
+\* Required unless `--allow-empty-api-key` (CLI) or `allow_empty_api_key=True` (`OpenAICompatibleLLMClient.from_env()`) is set.  
+† Required unless `--model` (CLI) or `model` / `default_model` (Python API) is provided.
+
+Precedence order: explicit CLI flags (or constructor/`build_agent_factory` arguments) > `ASTRO_KNIGHTS_LLM_*` > `OPENAI_*` > built-in defaults. Empty strings fall through to the next source.
