@@ -37,6 +37,8 @@ from astro_knights_engine import (
     get_legal_actions,
 )
 
+from .card_rag import CardRagContext, retrieve_card_context
+
 _MINION_TARGET_OPT_KINDS = frozenset({
     "deal_damage_target",
     "deal_divided_one",
@@ -81,6 +83,7 @@ class DecisionPrompt:
     phase: TurnPhase
     pending_kind: str | None = None
     raw_legal_action_count: int = 0
+    card_context: CardRagContext | None = None
 
     def action_id_for_number(self, number: int) -> str:
         """Return the engine ``action_id`` mapped to prompt choice ``number``."""
@@ -657,8 +660,14 @@ def serialize_decision_prompt(
     legal_actions: Sequence[Action] | None = None,
     *,
     max_discard_cards: int | None = None,
+    include_card_context: bool = True,
 ) -> DecisionPrompt:
     """Build a deterministic compact prompt and pruned action mapping for ``state``.
+
+    When ``include_card_context`` is True (the default), injects the minimal
+    verbatim card-text and keyword RAG reference section produced by
+    ``retrieve_card_context(state)`` between the board snapshot and the legal
+    action list.
 
     Raises ``ValueError`` if ``state`` is terminal or has no legal actions.
     """
@@ -675,6 +684,7 @@ def serialize_decision_prompt(
         )
 
     board_snapshot = serialize_board_state(state, max_discard_cards=max_discard_cards)
+    card_context = retrieve_card_context(state) if include_card_context else None
     pruned = prune_legal_actions(state, actions_list)
 
     action_lines = [f"Legal Actions (choose 1..{len(pruned.kept)}):"]
@@ -682,7 +692,11 @@ def serialize_decision_prompt(
         action_lines.append(f"  {item.number}. {item.label}")
     legal_actions_text = "\n".join(action_lines)
 
-    text = f"{board_snapshot}\n\n{legal_actions_text}"
+    sections = [board_snapshot]
+    if card_context is not None:
+        sections.append(card_context.text)
+    sections.append(legal_actions_text)
+    text = "\n\n".join(sections)
     return DecisionPrompt(
         text=text,
         board_snapshot=board_snapshot,
@@ -697,4 +711,5 @@ def serialize_decision_prompt(
             state.pending_resolution.kind if state.pending_resolution is not None else None
         ),
         raw_legal_action_count=len(actions_list),
+        card_context=card_context,
     )
