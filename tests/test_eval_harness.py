@@ -22,6 +22,7 @@ from astro_knights_agent import (
     LLMResponse,
     MockLLMClient,
     TokenUsage,
+    TurnTraceRecord,
     build_agent_factory,
     build_comparison_report,
     compare_agents,
@@ -34,6 +35,7 @@ from astro_knights_agent import (
     summarize_eval_results,
     write_eval_artifacts,
 )
+from astro_knights_agent.eval_harness import _parse_pinned_ref_from_requires
 from scripts import run_eval
 
 
@@ -307,6 +309,56 @@ class TestMetricAggregation(unittest.TestCase):
         assert summary.llm_telemetry is not None
         self.assertEqual(summary.llm_telemetry.total_tokens, 120)
 
+    def test_summarize_eval_results_per_turn_latency_from_turns(self) -> None:
+        games = [
+            _make_game_record(seed=1, turns=2, decision_latency_ms_total=150.0),
+            _make_game_record(seed=2, turns=1, decision_latency_ms_total=50.0),
+        ]
+
+        def _turn(seed: int, step_index: int, turn: int, latency_ms: float) -> TurnTraceRecord:
+            return TurnTraceRecord(
+                seed=seed,
+                agent_name="test-agent",
+                step_index=step_index,
+                turn=turn,
+                phase="player_main",
+                pending_kind=None,
+                legal_action_count=2,
+                prompt_action_count=None,
+                state_summary={},
+                raw_output=None,
+                reasoning=None,
+                chosen_action_id="a",
+                chosen_action_label=None,
+                chosen_action_number=None,
+                json_parse_ok=None,
+                schema_valid=None,
+                pre_masking_legal=None,
+                initial_error=None,
+                initial_client_error=False,
+                retry_count=0,
+                used_fallback=False,
+                latency_ms=latency_ms,
+                initial_latency_ms=None,
+                token_usage=None,
+                outcome=GameOutcome.VICTORY.value,
+            )
+
+        # Turn totals: (seed=1, turn=1) -> 130ms, (seed=1, turn=2) -> 20ms, (seed=2, turn=1) -> 50ms
+        turns = [
+            _turn(1, 0, 1, 100.0),
+            _turn(1, 1, 1, 30.0),
+            _turn(1, 2, 2, 20.0),
+            _turn(2, 0, 1, 50.0),
+        ]
+        summary = summarize_eval_results(games, turns=turns)
+        self.assertEqual(summary.latency_per_turn_ms.count, 3)
+        self.assertAlmostEqual(summary.latency_per_turn_ms.mean_ms, 200.0 / 3)
+        self.assertAlmostEqual(summary.latency_per_turn_ms.p50_ms, 50.0)
+        self.assertAlmostEqual(summary.latency_per_turn_ms.min_ms, 20.0)
+        self.assertAlmostEqual(summary.latency_per_turn_ms.max_ms, 130.0)
+        self.assertAlmostEqual(summary.avg_latency_per_turn_ms, 200.0 / 3)
+
 
 class TestEvalHarnessExecution(unittest.TestCase):
     def test_compare_random_and_heuristic_and_write_artifacts(self) -> None:
@@ -515,6 +567,19 @@ class TestEvalHarnessExecution(unittest.TestCase):
         self.assertEqual(inv_res.summary.stalled_games, 0)
         self.assertEqual(len(inv_res.summary.failure_details), 1)
 
+    def test_agent_decisions_matches_turns_when_step_raises(self) -> None:
+        class _IllegalActionAgent:
+            name = "illegal"
+
+            def select_action(self, state: object, legal_actions: object) -> str:
+                return "not-a-real-action-id"
+
+        res = evaluate_agent(lambda s: _IllegalActionAgent(), [101], max_steps=100)
+        self.assertEqual(res.summary.exceptions, 1)
+        self.assertEqual(res.games[0].agent_decisions, 1)
+        self.assertEqual(len(res.turns), 1)
+        self.assertEqual(res.summary.decision_latency_ms.count, 1)
+
 
 class TestRunEvalCLI(unittest.TestCase):
     def test_cli_runs_baselines_and_writes_artifacts(self) -> None:
@@ -561,6 +626,59 @@ class TestRunEvalCLI(unittest.TestCase):
                 run_eval.main(["--seed-set", "dev", "--seeds", "1,2"])
         self.assertEqual(ctx.exception.code, 2)
 
+        for bad_args in (
+            ["--agent", "heuristic", "--max-steps", "-1"],
+            ["--agent", "heuristic", "--max-retries", "-1"],
+            ["--agent", "heuristic", "--max-discard-cards", "0"],
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = run_eval.main(bad_args)
+            self.assertEqual(code, 2, f"Expected exit code 2 for {bad_args}")
+
+    def test_eager_validation_in_build_agent_factory_and_llm_agent(self) -> None:
+        mock_client = MockLLMClient([])
+        with self.assertRaises(ValueError):
+            build_agent_factory("llm", model="m", client=mock_client, max_retries=-1)
+        with self.assertRaises(ValueError):
+            build_agent_factory("llm", model="m", client=mock_client, max_discard_cards=0)
+        with self.assertRaises(ValueError):
+            LLMAgent(mock_client, max_discard_cards=0)
+
+    def test_format_engine_header_distinguishes_installed_pinned_and_editable(self) -> None:
+        pinned = "ee8056a353e900d634eeac2bdab1332f11817052b74245f0bd2bda97602ab6e2"
+        other = "1111111111112222222222223333333333334444"
+        self.assertEqual(
+            run_eval._format_engine_header(
+                {"version": "0.1.0", "installed_commit": pinned, "pinned_ref": pinned, "editable": False}
+            ),
+            "Engine: astro-knights-engine 0.1.0 (commit ee8056a353e9)",
+        )
+        self.assertEqual(
+            run_eval._format_engine_header(
+                {"version": "0.1.0", "installed_commit": other, "pinned_ref": pinned, "editable": False}
+            ),
+            "Engine: astro-knights-engine 0.1.0 (commit 111111111111, pinned ee8056a353e9)",
+        )
+        self.assertEqual(
+            run_eval._format_engine_header(
+                {"version": "0.1.0", "installed_commit": None, "pinned_ref": pinned, "editable": True}
+            ),
+            "Engine: astro-knights-engine 0.1.0 (editable, pinned ee8056a353e9)",
+        )
+        self.assertEqual(
+            run_eval._format_engine_header(
+                {"version": "0.1.0", "installed_commit": other, "pinned_ref": pinned, "editable": True}
+            ),
+            "Engine: astro-knights-engine 0.1.0 (commit 111111111111, pinned ee8056a353e9, editable)",
+        )
+        self.assertEqual(
+            run_eval._format_engine_header(
+                {"version": "0.1.0", "installed_commit": None, "pinned_ref": None, "editable": False}
+            ),
+            "Engine: astro-knights-engine 0.1.0 (unpinned)",
+        )
+
 
 class TestEnginePinningMetadata(unittest.TestCase):
     def test_pyproject_pins_engine_to_commit_sha(self) -> None:
@@ -601,6 +719,25 @@ class TestEnginePinningMetadata(unittest.TestCase):
         self.assertEqual(info["pinned_ref"], sha)
         self.assertEqual(info["installed_commit"], sha)
         self.assertFalse(info["editable"])
+
+    def test_parse_pinned_ref_matches_exact_pep503_name(self) -> None:
+        sha = "ee8056a353e900d634eeac2bdab1332f11817052b74245f0bd2bda97602ab6e2"
+        other_sha = "1111111111112222222222223333333333334444"
+        url, ref = _parse_pinned_ref_from_requires(
+            [
+                f"astro-knights-engine-extra @ git+https://github.com/example/extra.git@{other_sha}",
+                f"astro_knights_engine @ git+https://github.com/prhineh1/Astro-Knights-Engine.git@{sha}",
+            ]
+        )
+        self.assertEqual(ref, sha)
+        self.assertEqual(url, f"git+https://github.com/prhineh1/Astro-Knights-Engine.git@{sha}")
+
+        self.assertEqual(
+            _parse_pinned_ref_from_requires(
+                [f"astro-knights-engine-extra @ git+https://github.com/example/extra.git@{other_sha}"]
+            ),
+            (None, None),
+        )
 
 
 if __name__ == "__main__":

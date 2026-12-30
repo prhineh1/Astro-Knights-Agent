@@ -173,11 +173,43 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_engine_header(engine: dict[str, object]) -> str:
+    """Format the CLI engine provenance line without conflating installed and pinned refs."""
+
+    def _short(ref: str) -> str:
+        return ref[:12] if len(ref) > 12 else ref
+
+    engine_ver = str(engine.get("version") or "unknown")
+    installed_commit = engine.get("installed_commit")
+    pinned_ref = engine.get("pinned_ref")
+    editable = bool(engine.get("editable"))
+
+    parts: list[str] = []
+    if isinstance(installed_commit, str) and installed_commit:
+        parts.append(f"commit {_short(installed_commit)}")
+        if isinstance(pinned_ref, str) and pinned_ref and pinned_ref != installed_commit:
+            parts.append(f"pinned {_short(pinned_ref)}")
+        if editable:
+            parts.append("editable")
+    elif editable:
+        parts.append("editable")
+        if isinstance(pinned_ref, str) and pinned_ref:
+            parts.append(f"pinned {_short(pinned_ref)}")
+    elif isinstance(pinned_ref, str) and pinned_ref:
+        parts.append(f"pinned {_short(pinned_ref)}")
+    else:
+        parts.append("unpinned")
+
+    return f"Engine: astro-knights-engine {engine_ver} ({', '.join(parts)})"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
     try:
+        if args.max_steps < 0:
+            raise ValueError(f"max_steps must be non-negative, got {args.max_steps}")
         agent_names = _parse_agent_list(args.agents)
         explicit_seeds = (
             _parse_seed_list(args.seeds) if args.seeds is not None else None
@@ -226,11 +258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     engine = get_engine_info()
-    engine_ver = engine.get("version") or "unknown"
-    engine_ref = engine.get("installed_commit") or engine.get("pinned_ref") or "unpinned"
-    engine_ref_short = engine_ref[:12] if len(engine_ref) > 12 else engine_ref
-    editable_tag = ", editable" if engine.get("editable") else ""
-    print(f"Engine: astro-knights-engine {engine_ver} (ref {engine_ref_short}{editable_tag})")
+    print(_format_engine_header(engine))
     print(
         f"Seed set: {seed_set_label} ({SEED_SUITE_VERSION}, {len(seeds)} seeds)"
     )

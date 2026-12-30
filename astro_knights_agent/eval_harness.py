@@ -620,9 +620,15 @@ def summarize_eval_results(
     avg_latency_per_turn_ms = (
         total_latency_ms / total_turns if total_turns > 0 else 0.0
     )
-    latency_per_turn_stats = compute_latency_stats(
-        [g.avg_latency_per_turn_ms for g in games]
-    )
+    if turns:
+        turn_totals: dict[tuple[str, int, int], float] = {}
+        for t in turns:
+            key = (t.agent_name, t.seed, t.turn)
+            turn_totals[key] = turn_totals.get(key, 0.0) + t.latency_ms
+        per_turn_latencies: Sequence[float] = list(turn_totals.values())
+    else:
+        per_turn_latencies = [g.avg_latency_per_turn_ms for g in games]
+    latency_per_turn_stats = compute_latency_stats(per_turn_latencies)
     decision_latencies = [t.latency_ms for t in turns]
     if not decision_latencies and llm_traces:
         decision_latencies = [t.latency_ms for t in llm_traces]
@@ -819,10 +825,10 @@ def _run_single_game(
                 }
             )
 
+            agent_decisions += 1
             prev_state = state
             prev_hash = hash(prev_state) if verify_invariants else None
             state = adapter.step(state, action_id)
-            agent_decisions += 1
 
             if verify_invariants:
                 try:
@@ -1085,6 +1091,12 @@ def build_agent_factory(
 ) -> tuple[str, AgentFactory, str | None]:
     """Build ``(agent_name, factory, model_label)`` for ``random``, ``heuristic``, or ``llm``."""
     key = agent_spec.strip().lower()
+    if max_retries < 0:
+        raise ValueError(f"max_retries must be non-negative, got {max_retries}")
+    if max_discard_cards is not None and max_discard_cards < 1:
+        raise ValueError(
+            f"max_discard_cards must be >= 1 or None, got {max_discard_cards}"
+        )
     if key == "random":
         return "random", (lambda seed: RandomAgent(seed=seed, name="random")), None
     if key == "heuristic":
@@ -1209,6 +1221,9 @@ def format_comparison_table(summaries: Sequence[EvalSummary]) -> str:
 
 _ENGINE_DIST_NAME = "astro-knights-engine"
 _AGENT_DIST_NAME = "astro-knights-agent"
+_ENGINE_REQ_NAME_RE = re.compile(
+    r"^astro[-_]knights[-_]engine(?:\s|\[|@|;|$)", re.IGNORECASE
+)
 _GIT_REF_RE = re.compile(r"git\+[^;\s]+@([0-9A-Za-z._/\-]+)")
 
 
@@ -1218,7 +1233,7 @@ def _parse_pinned_ref_from_requires(requires: Sequence[str] | None) -> tuple[str
         return None, None
     for req in requires:
         normalized = req.strip()
-        if not normalized.lower().startswith(_ENGINE_DIST_NAME):
+        if not _ENGINE_REQ_NAME_RE.match(normalized):
             continue
         match = _GIT_REF_RE.search(normalized)
         if match:
