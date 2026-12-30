@@ -25,6 +25,7 @@ from astro_knights_agent import (
     build_agent_factory,
     compare_agents,
     format_comparison_table,
+    get_engine_info,
     resolve_seeds,
     write_eval_artifacts,
 )
@@ -224,6 +225,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         metadata=metadata,
     )
 
+    engine = get_engine_info()
+    engine_ver = engine.get("version") or "unknown"
+    engine_ref = engine.get("installed_commit") or engine.get("pinned_ref") or "unpinned"
+    engine_ref_short = engine_ref[:12] if len(engine_ref) > 12 else engine_ref
+    editable_tag = ", editable" if engine.get("editable") else ""
+    print(f"Engine: astro-knights-engine {engine_ver} (ref {engine_ref_short}{editable_tag})")
     print(
         f"Seed set: {seed_set_label} ({SEED_SUITE_VERSION}, {len(seeds)} seeds)"
     )

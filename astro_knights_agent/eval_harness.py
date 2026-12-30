@@ -22,9 +22,11 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -1205,15 +1207,85 @@ def format_comparison_table(summaries: Sequence[EvalSummary]) -> str:
     return "\n".join(lines)
 
 
+_ENGINE_DIST_NAME = "astro-knights-engine"
+_AGENT_DIST_NAME = "astro-knights-agent"
+_GIT_REF_RE = re.compile(r"git\+[^;\s]+@([0-9A-Za-z._/\-]+)")
+
+
+def _parse_pinned_ref_from_requires(requires: Sequence[str] | None) -> tuple[str | None, str | None]:
+    """Extract ``(source_url, ref)`` for ``astro-knights-engine`` from ``Requires-Dist``."""
+    if not requires:
+        return None, None
+    for req in requires:
+        normalized = req.strip()
+        if not normalized.lower().startswith(_ENGINE_DIST_NAME):
+            continue
+        match = _GIT_REF_RE.search(normalized)
+        if match:
+            url_part = normalized.split("@", 1)[1].split(";", 1)[0].strip()
+            return url_part, match.group(1)
+    return None, None
+
+
+def get_engine_info() -> dict[str, Any]:
+    """Return installed version and pinned/source ref metadata for ``astro-knights-engine``."""
+    version: str | None = None
+    installed_commit: str | None = None
+    source_url: str | None = None
+    editable = False
+
+    try:
+        engine_dist = importlib.metadata.distribution(_ENGINE_DIST_NAME)
+        version = engine_dist.version
+        raw_direct_url = engine_dist.read_text("direct_url.json")
+        if raw_direct_url:
+            direct_url = json.loads(raw_direct_url)
+            if isinstance(direct_url, dict):
+                raw_url = direct_url.get("url")
+                if isinstance(raw_url, str):
+                    source_url = raw_url
+                dir_info = direct_url.get("dir_info")
+                if isinstance(dir_info, dict):
+                    editable = bool(dir_info.get("editable", False))
+                vcs_info = direct_url.get("vcs_info")
+                if isinstance(vcs_info, dict):
+                    commit_id = vcs_info.get("commit_id")
+                    if isinstance(commit_id, str) and commit_id:
+                        installed_commit = commit_id
+    except (importlib.metadata.PackageNotFoundError, json.JSONDecodeError, OSError):
+        pass
+
+    pinned_url: str | None = None
+    pinned_ref: str | None = None
+    try:
+        agent_dist = importlib.metadata.distribution(_AGENT_DIST_NAME)
+        pinned_url, pinned_ref = _parse_pinned_ref_from_requires(agent_dist.requires)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+
+    return {
+        "package": _ENGINE_DIST_NAME,
+        "version": version,
+        "pinned_ref": pinned_ref,
+        "pinned_url": pinned_url,
+        "installed_commit": installed_commit,
+        "source_url": source_url,
+        "editable": editable,
+    }
+
+
 def build_comparison_report(
     summaries: Sequence[EvalSummary],
     *,
     created_at_utc: str | None = None,
+    engine_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a machine-readable JSON comparison report from ``summaries``."""
     first = summaries[0] if summaries else None
+    resolved_engine = engine_info if engine_info is not None else get_engine_info()
     report: dict[str, Any] = {
         "schema_version": "1",
+        "engine": resolved_engine,
         "seed_set": first.seed_set if first is not None else "none",
         "seed_suite_version": first.seed_suite_version
         if first is not None

@@ -6,9 +6,10 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from astro_knights_engine import GameOutcome, HeuristicAgent, RandomAgent
 
@@ -27,6 +28,7 @@ from astro_knights_agent import (
     compute_latency_stats,
     evaluate_agent,
     format_comparison_table,
+    get_engine_info,
     get_seed_suite,
     resolve_seeds,
     summarize_eval_results,
@@ -354,6 +356,8 @@ class TestEvalHarnessExecution(unittest.TestCase):
 
             loaded_summary = json.loads(paths["summary"].read_text(encoding="utf-8"))
             self.assertIn("created_at_utc", loaded_summary)
+            self.assertIn("engine", loaded_summary)
+            self.assertEqual(loaded_summary["engine"]["package"], "astro-knights-engine")
             self.assertEqual(len(loaded_summary["agents"]), 2)
 
             game_lines = [
@@ -531,6 +535,7 @@ class TestRunEvalCLI(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             output = stdout.getvalue()
+            self.assertIn("Engine: astro-knights-engine", output)
             self.assertIn("Seed set: custom (v1, 2 seeds)", output)
             self.assertIn("random", output)
             self.assertIn("heuristic", output)
@@ -555,6 +560,47 @@ class TestRunEvalCLI(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 run_eval.main(["--seed-set", "dev", "--seeds", "1,2"])
         self.assertEqual(ctx.exception.code, 2)
+
+
+class TestEnginePinningMetadata(unittest.TestCase):
+    def test_pyproject_pins_engine_to_commit_sha(self) -> None:
+        pyproject_path = Path(__file__).resolve().parent.parent / "pyproject.toml"
+        text = pyproject_path.read_text(encoding="utf-8")
+        match = re.search(
+            r"astro-knights-engine\s*@\s*git\+https://github\.com/prhineh1/Astro-Knights-Engine\.git@([0-9a-fA-F]+)",
+            text,
+        )
+        self.assertIsNotNone(match, "Expected astro-knights-engine to be pinned to a commit SHA")
+        assert match is not None
+        self.assertIn(len(match.group(1)), (40, 64))
+        self.assertNotIn("@main", text)
+
+    def test_get_engine_info_reads_git_direct_url_and_requires(self) -> None:
+        sha = "ee8056a353e900d634eeac2bdab1332f11817052b74245f0bd2bda97602ab6e2"
+        engine_dist = MagicMock()
+        engine_dist.version = "0.1.0"
+        engine_dist.read_text.return_value = json.dumps(
+            {
+                "url": "https://github.com/prhineh1/Astro-Knights-Engine.git",
+                "vcs_info": {"vcs": "git", "commit_id": sha, "requested_revision": sha},
+            }
+        )
+        agent_dist = MagicMock()
+        agent_dist.requires = [
+            f"astro-knights-engine @ git+https://github.com/prhineh1/Astro-Knights-Engine.git@{sha}"
+        ]
+
+        def _fake_dist(name: str) -> MagicMock:
+            return engine_dist if name == "astro-knights-engine" else agent_dist
+
+        with patch("astro_knights_agent.eval_harness.importlib.metadata.distribution", side_effect=_fake_dist):
+            info = get_engine_info()
+
+        self.assertEqual(info["package"], "astro-knights-engine")
+        self.assertEqual(info["version"], "0.1.0")
+        self.assertEqual(info["pinned_ref"], sha)
+        self.assertEqual(info["installed_commit"], sha)
+        self.assertFalse(info["editable"])
 
 
 if __name__ == "__main__":
