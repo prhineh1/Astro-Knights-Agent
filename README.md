@@ -135,3 +135,50 @@ python scripts/run_eval.py --agent llm --model o3-mini \
   --extra-body '{"reasoning_effort": "medium", "max_completion_tokens": 4096}' \
   --seed-set smoke --output-dir runs/smoke-o3-mini
 ```
+
+## Trajectory Replay & Failure-Mode Diagnosis (`scripts/analyze_run.py`)
+
+`scripts/analyze_run.py` deterministically replays Phase 2 evaluation artifacts (`summary.json`, `games.jsonl`, `turns.jsonl`) from `build_initial_mvp_state(rng_seed=seed)` through `EngineAdapter`, verifying exact turn/phase/pending-resolution alignment, action legality, forced-action counts, and final outcomes without requiring `turns.jsonl` to persist full prompt text.
+
+```bash
+# Summarize automated diagnostic signals across all lost games
+python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o --losses-only
+
+# Replay a specific lost seed/turn/phase with full board state, discard order, legal actions, and reasoning
+python scripts/analyze_run.py --run-dir runs/dev-gpt4o --seed 101 --turn 12 --phase player_draw --replay
+
+# Generate a starter diagnosis tag template, edit tags/turning_point_steps/notes, then summarize
+python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o \
+  --losses-only --tags-file runs/dev-gpt4o/diagnosis.json --init-tags
+python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o \
+  --losses-only --tags-file runs/dev-gpt4o/diagnosis.json
+
+# Compare losses against a HeuristicAgent reference run and export full JSON analysis
+python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o --losses-only \
+  --compare-dir runs/dev-baselines --output-json runs/dev-gpt4o/analysis.json
+```
+
+| Flag | Type / Values | Default | Description |
+| --- | --- | --- | --- |
+| `--run-dir` | path | required | Phase 2 evaluation directory containing `summary.json`, `games.jsonl`, and `turns.jsonl`. |
+| `--losses-only` | flag | `False` | Restrict replay, diagnostics, and tag template generation to lost games. |
+| `--agent` | `str` | all | Filter to a single `agent_name` from `games.jsonl` / `turns.jsonl`. |
+| `--seed` / `--seeds` | `int` / CSV `int` | all | Filter to one seed or a comma-separated list of seeds (mutually exclusive). |
+| `--turn` | `int` | all | Filter `--replay` output to a specific turn number. |
+| `--phase` | `str` | all | Filter `--replay` output to a specific turn phase (e.g. `player_main`, `player_draw`). |
+| `--replay` | flag | `False` | Print reconstructed hand, equipped weapons, play area, ordered discard pile, market row, numbered legal actions, chosen action, and logged `reasoning` / `reasoning_content`. |
+| `--max-discard-cards` | `int` (`>= 1`) | unset | Optional cap on discard-pile entries displayed in `--replay` mode. |
+| `--early-turn-cutoff` | `int` (`>= 1`) | `8` | Turn threshold for early-game economy vs. weapon acquisition metrics. |
+| `--tags-file` | path | unset | Path to a `diagnosis.json` tag file. Summarizes existing tags, or writes a starter template with `--init-tags`. |
+| `--init-tags` | flag | `False` | Write a starter failure-mode tag template to `--tags-file`. |
+| `--overwrite-tags` | flag | `False` | Allow `--init-tags` to overwrite an existing `--tags-file`. |
+| `--compare-dir` | path | unset | Reference evaluation run directory to highlight losses on seeds the reference agent (default: `heuristic`) wins. |
+| `--compare-agent` | `str` | `heuristic` / first | Explicit `agent_name` to select from `--compare-dir`. |
+| `--output-json` | path | unset | Write machine-readable aggregate diagnostics, per-game metrics, comparison, and tag summary as JSON. |
+
+### Automated Diagnostic Signals & Canonical Tags
+
+- **Over-buying damage vs. economy:** Early-game (`turns <= 8`) Fuel, Tech, Slot, and Weapon acquisitions, purchases by supply deck, overcharge counts, and unspent energy at the end of every main phase (including auto-advanced forced `end_main_phase` steps).
+- **Missed combo / charge timing:** Decisions spent at Full Power without activating Silas's heal (when injured and not exhausted) or Ylong's `+3` attack (with a weapon equipped), Silas exhaustion turn, and unfired equipped weapons left at the end of Attack Phase.
+- **Discard-order blindness & targeting:** Draw-phase `discard_played` / `discard_hand` ordering choices under the no-shuffle deck-flip rule (distinguishing nontrivial choices and tracking lower-cost-before-higher and starter-before-upgraded placements), plus boss damage dealt and Droid/Minion progression.
+- **Canonical tags (`diagnosis.json`):** `discard_order_blindness`, `over_buying_damage_vs_economy`, `missed_combo_charge_timing`, `suboptimal_targeting`, and `other`, with `turning_point_steps` (`step_index` references), free-text `notes`, and read-only heuristic `auto_signals`.
