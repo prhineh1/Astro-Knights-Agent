@@ -34,11 +34,12 @@ from astro_knights_agent import (
     compute_game_diagnostics,
     create_tag_template,
     evaluate_agent,
+    format_diagnostics_report,
     format_replay_step,
     load_eval_run,
     load_tag_file,
+    prune_legal_actions,
     replay_game,
-    serialize_decision_prompt,
     summarize_tags,
     validate_tag_data,
     write_eval_artifacts,
@@ -65,7 +66,7 @@ def _make_fake_step(
     reasoning_content: str | None = None,
 ) -> ReplayStep:
     legal = tuple(get_legal_actions(state) if legal_actions is None else legal_actions)
-    prompt = serialize_decision_prompt(state, legal, include_card_context=False)
+    pruned = prune_legal_actions(state, legal)
     chosen_label = next(
         (a.label for a in legal if a.action_id == chosen_action_id),
         chosen_action_id,
@@ -83,10 +84,10 @@ def _make_fake_step(
         ),
         state=state,
         legal_actions=legal,
-        prompt=prompt,
+        pruned=pruned,
         chosen_action_id=chosen_action_id,
         chosen_action_label=chosen_label,
-        chosen_action_number=prompt.action_id_to_number.get(chosen_action_id),
+        chosen_action_number=pruned.action_id_to_number.get(chosen_action_id),
         reasoning=reasoning,
         reasoning_content=reasoning_content,
         finish_reason="stop",
@@ -178,7 +179,7 @@ class TestDeterministicReplay(unittest.TestCase):
         for step in replay.steps:
             self.assertIsNotNone(step.chosen_action_number)
             self.assertGreaterEqual(step.chosen_action_number, 1)
-            self.assertLessEqual(step.chosen_action_number, len(step.prompt.actions))
+            self.assertLessEqual(step.chosen_action_number, len(step.pruned.kept))
 
     def test_replay_raises_on_turn_mismatch(self) -> None:
         game = self.random_res.games[0].to_dict()
@@ -471,6 +472,251 @@ class TestDiagnosticsAndAggregation(unittest.TestCase):
         empty_agg = aggregate_diagnostics([])
         self.assertEqual(empty_agg.num_games, 0)
 
+    def test_no_false_positive_ability_skips_when_activated_later_in_main_phase(self) -> None:
+        base = EngineAdapter().advance(build_initial_mvp_state(rng_seed=101)).state
+        player = base.players[0]
+        hw = base.homeworld
+        weapon = next(c for c in player.hand if c.card_type == CardType.WEAPON)
+        fuel = next(c for c in player.hand if c.card_type == CardType.FUEL)
+        hand_rest = tuple(
+            c
+            for c in player.hand
+            if c.instance_id not in {weapon.instance_id, fuel.instance_id}
+        )
+        full_power_state = replace(
+            base,
+            turn_number=5,
+            phase=TurnPhase.PLAYER_MAIN,
+            players=(
+                replace(
+                    player,
+                    power=player.max_power,
+                    health=player.max_health - 2,
+                    is_exhausted=False,
+                    hand=(fuel, *hand_rest),
+                    equipped_weapons=(weapon,),
+                ),
+            ),
+            homeworld=replace(hw, power=hw.max_power),
+        )
+        main_legal = [
+            Action(action_id=f"play_card:{fuel.instance_id}", kind="play_card", label="Play Power Core"),
+            Action(action_id="activate_hero_ability", kind="activate_hero_ability", label="Silas heal"),
+            Action(action_id="activate_homeworld_ability", kind="activate_homeworld_ability", label="Ylong +3"),
+            Action(action_id="end_main_phase", kind="end_main_phase", label="End Main Phase"),
+        ]
+        play_fuel_step = _make_fake_step(
+            state=full_power_state,
+            step_index=0,
+            chosen_action_id=f"play_card:{fuel.instance_id}",
+            legal_actions=main_legal,
+        )
+        activate_silas_step = _make_fake_step(
+            state=full_power_state,
+            step_index=1,
+            chosen_action_id="activate_hero_ability",
+            legal_actions=main_legal[1:],
+        )
+        activate_ylong_step = _make_fake_step(
+            state=replace(
+                full_power_state,
+                players=(replace(full_power_state.players[0], power=0),),
+            ),
+            step_index=2,
+            chosen_action_id="activate_homeworld_ability",
+            legal_actions=main_legal[2:],
+        )
+        end_main_step = _make_fake_step(
+            state=replace(
+                full_power_state,
+                players=(replace(full_power_state.players[0], power=0),),
+                homeworld=replace(hw, power=0),
+            ),
+            step_index=3,
+            chosen_action_id="end_main_phase",
+            legal_actions=[main_legal[3]],
+        )
+        replay = ReplayResult(
+            seed=101,
+            agent_name="test-agent",
+            outcome=GameOutcome.VICTORY.value,
+            won=True,
+            turns=5,
+            forced_actions=0,
+            agent_decisions=4,
+            initial_state=base,
+            final_state=base,
+            steps=(play_fuel_step, activate_silas_step, activate_ylong_step, end_main_step),
+            silas_exhausted_turn=None,
+            turn_progression=(),
+        )
+        diag = compute_game_diagnostics(replay)
+        self.assertEqual(diag.silas_full_power_decisions_skipped, 0)
+        self.assertEqual(diag.ylong_full_power_decisions_skipped, 0)
+        self.assertEqual(diag.silas_ability_activations, 1)
+        self.assertEqual(diag.ylong_ability_activations, 1)
+
+    def test_discard_hand_ordering_excludes_end_draw_and_kept_cards(self) -> None:
+        base = EngineAdapter().advance(build_initial_mvp_state(rng_seed=101)).state
+        player = base.players[0]
+        starter = next(c for c in player.hand if c.card_id == "power_core")
+        starter_2 = next(
+            c
+            for c in player.hand
+            if c.card_id == "power_core" and c.instance_id != starter.instance_id
+        )
+        weapon_deck = next(
+            d for d in base.market_row.supply_decks if d.deck_id.value == "weapon_56"
+        )
+        upgraded = weapon_deck.cards[0]
+        updated_decks = tuple(
+            replace(d, cards=d.cards[1:]) if d.deck_id.value == "weapon_56" else d
+            for d in base.market_row.supply_decks
+        )
+        base_with_upgraded = replace(
+            base,
+            market_row=replace(base.market_row, supply_decks=updated_decks),
+        )
+
+        # Case 1: Only identical starters in hand + end_draw_phase -> NOT nontrivial
+        draw_identical = replace(
+            base,
+            turn_number=4,
+            phase=TurnPhase.PLAYER_DRAW,
+            players=(replace(player, hand=(starter, starter_2)),),
+        )
+        step_identical = _make_fake_step(
+            state=draw_identical,
+            step_index=0,
+            chosen_action_id=f"discard_hand:{starter.instance_id}",
+            legal_actions=[
+                Action(action_id=f"discard_hand:{starter.instance_id}", kind="discard_hand", label="Discard Power Core"),
+                Action(action_id=f"discard_hand:{starter_2.instance_id}", kind="discard_hand", label="Discard Power Core"),
+                Action(action_id="end_draw_phase", kind="end_draw_phase", label="End Draw Phase"),
+            ],
+        )
+
+        # Case 2: Discard starter, KEEP upgraded card -> nontrivial, NOT flagged as bad ordering
+        draw_keep = replace(
+            base_with_upgraded,
+            turn_number=5,
+            phase=TurnPhase.PLAYER_DRAW,
+            players=(replace(player, hand=(starter, upgraded)),),
+        )
+        step_keep = _make_fake_step(
+            state=draw_keep,
+            step_index=1,
+            chosen_action_id=f"discard_hand:{starter.instance_id}",
+            legal_actions=[
+                Action(action_id=f"discard_hand:{starter.instance_id}", kind="discard_hand", label="Discard Power Core"),
+                Action(action_id=f"discard_hand:{upgraded.instance_id}", kind="discard_hand", label="Discard Particle Cannon"),
+                Action(action_id="end_draw_phase", kind="end_draw_phase", label="End Draw Phase"),
+            ],
+        )
+        step_end_keep = _make_fake_step(
+            state=replace(draw_keep, players=(replace(player, hand=(upgraded,)),)),
+            step_index=2,
+            chosen_action_id="end_draw_phase",
+            legal_actions=[
+                Action(action_id=f"discard_hand:{upgraded.instance_id}", kind="discard_hand", label="Discard Particle Cannon"),
+                Action(action_id="end_draw_phase", kind="end_draw_phase", label="End Draw Phase"),
+            ],
+        )
+
+        # Case 3: Discard starter AND THEN discard upgraded card in same draw phase -> flagged!
+        draw_both = replace(
+            base_with_upgraded,
+            turn_number=6,
+            phase=TurnPhase.PLAYER_DRAW,
+            players=(replace(player, hand=(starter, upgraded)),),
+        )
+        step_both_1 = _make_fake_step(
+            state=draw_both,
+            step_index=3,
+            chosen_action_id=f"discard_hand:{starter.instance_id}",
+            legal_actions=[
+                Action(action_id=f"discard_hand:{starter.instance_id}", kind="discard_hand", label="Discard Power Core"),
+                Action(action_id=f"discard_hand:{upgraded.instance_id}", kind="discard_hand", label="Discard Particle Cannon"),
+                Action(action_id="end_draw_phase", kind="end_draw_phase", label="End Draw Phase"),
+            ],
+        )
+        step_both_2 = _make_fake_step(
+            state=replace(draw_both, players=(replace(player, hand=(upgraded,)),)),
+            step_index=4,
+            chosen_action_id=f"discard_hand:{upgraded.instance_id}",
+            legal_actions=[
+                Action(action_id=f"discard_hand:{upgraded.instance_id}", kind="discard_hand", label="Discard Particle Cannon"),
+                Action(action_id="end_draw_phase", kind="end_draw_phase", label="End Draw Phase"),
+            ],
+        )
+
+        replay = ReplayResult(
+            seed=101,
+            agent_name="test-agent",
+            outcome=GameOutcome.VICTORY.value,
+            won=True,
+            turns=6,
+            forced_actions=0,
+            agent_decisions=5,
+            initial_state=base,
+            final_state=base,
+            steps=(step_identical, step_keep, step_end_keep, step_both_1, step_both_2),
+            silas_exhausted_turn=None,
+            turn_progression=(),
+        )
+        diag = compute_game_diagnostics(replay)
+        self.assertEqual(diag.draw_discard_decisions, 4)
+        self.assertEqual(diag.draw_discard_nontrivial_choices, 2)
+        self.assertEqual(diag.draw_discard_lower_cost_before_higher_count, 1)
+        self.assertEqual(diag.draw_discard_starter_before_upgraded_count, 1)
+
+    def test_unfired_weapons_counts_legal_attacks_only(self) -> None:
+        base = EngineAdapter().advance(build_initial_mvp_state(rng_seed=101)).state
+        player = base.players[0]
+        w1 = next(c for c in player.hand if c.card_type == CardType.WEAPON)
+        weapon_deck = next(
+            d for d in base.market_row.supply_decks if d.deck_id.value == "weapon_56"
+        )
+        w2 = weapon_deck.cards[0]
+        updated_decks = tuple(
+            replace(d, cards=d.cards[1:]) if d.deck_id.value == "weapon_56" else d
+            for d in base.market_row.supply_decks
+        )
+        hand_without_w1 = tuple(c for c in player.hand if c.instance_id != w1.instance_id)
+        attack_state = replace(
+            base,
+            turn_number=6,
+            phase=TurnPhase.PLAYER_ATTACK,
+            market_row=replace(base.market_row, supply_decks=updated_decks),
+            players=(replace(player, hand=hand_without_w1, equipped_weapons=(w1, w2)),),
+        )
+        attack_step = _make_fake_step(
+            state=attack_state,
+            step_index=0,
+            chosen_action_id="end_attack_phase",
+            legal_actions=[
+                Action(action_id=f"attack_weapon:{w1.instance_id}", kind="attack_weapon", label="Attack w1"),
+                Action(action_id="end_attack_phase", kind="end_attack_phase", label="End Attack Phase"),
+            ],
+        )
+        replay = ReplayResult(
+            seed=101,
+            agent_name="test-agent",
+            outcome=GameOutcome.VICTORY.value,
+            won=True,
+            turns=6,
+            forced_actions=0,
+            agent_decisions=1,
+            initial_state=base,
+            final_state=base,
+            steps=(attack_step,),
+            silas_exhausted_turn=None,
+            turn_progression=(),
+        )
+        diag = compute_game_diagnostics(replay)
+        self.assertEqual(diag.end_attack_with_unfired_weapons_count, 1)
+        self.assertEqual(diag.unfired_weapons_left_total, 1)
+
 
 class TestTaggingAndComparison(unittest.TestCase):
     def test_tag_template_validation_and_summary(self) -> None:
@@ -547,6 +793,14 @@ class TestTaggingAndComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_tag_data(bad_step)
 
+        for bad_seed in (True, False, 1.5, "101", None, []):
+            with self.assertRaises(ValueError):
+                validate_tag_data({"entries": [{"agent_name": "a", "seed": bad_seed}]})
+
+        for bad_agent in ("", None, 123, []):
+            with self.assertRaises(ValueError):
+                validate_tag_data({"entries": [{"agent_name": bad_agent, "seed": 1}]})
+
     def test_compare_against_reference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir = Path(tmp) / "ref"
@@ -577,6 +831,46 @@ class TestTaggingAndComparison(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 compare_against_reference(primary, ref_run, ref_agent="missing")
+
+    def test_format_diagnostics_report_disambiguates_multi_agent_reference_losses(self) -> None:
+        base = EngineAdapter().advance(build_initial_mvp_state(rng_seed=101)).state
+        replay = ReplayResult(
+            seed=101,
+            agent_name="a",
+            outcome="defeat_homeworld",
+            won=False,
+            turns=10,
+            forced_actions=0,
+            agent_decisions=0,
+            initial_state=base,
+            final_state=base,
+            steps=(),
+            silas_exhausted_turn=None,
+            turn_progression=(),
+        )
+        diags = [compute_game_diagnostics(replay)]
+        agg = aggregate_diagnostics(diags)
+        multi_cmp = {
+            "reference_agent": "heuristic",
+            "reference_run_dir": "runs/ref",
+            "matched_games": 2,
+            "both_won": 0,
+            "both_lost": 0,
+            "losses_where_reference_won": [
+                {"seed": 101, "agent_name": "agent_a"},
+                {"seed": 101, "agent_name": "agent_b"},
+            ],
+        }
+        rendered = format_diagnostics_report(diags, agg, comparison=multi_cmp)
+        self.assertIn("101 (agent_a), 101 (agent_b)", rendered)
+
+        single_cmp = {
+            **multi_cmp,
+            "losses_where_reference_won": [{"seed": 101, "agent_name": "agent_a"}],
+        }
+        rendered_single = format_diagnostics_report(diags, agg, comparison=single_cmp)
+        self.assertIn("Priority review seeds (lost while ref won): 101", rendered_single)
+        self.assertNotIn("101 (agent_a)", rendered_single)
 
 
 class TestAnalyzeRunCLI(unittest.TestCase):
@@ -626,6 +920,9 @@ class TestAnalyzeRunCLI(unittest.TestCase):
 
             analysis = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(analysis["aggregate"]["num_games"], 2)
+            self.assertNotIn("turn", analysis["filters"])
+            self.assertNotIn("phase", analysis["filters"])
+            self.assertNotIn("replay_filters", analysis)
             self.assertIsNotNone(analysis["comparison"])
             self.assertIsNotNone(analysis["tag_summary"])
 
@@ -662,6 +959,7 @@ class TestAnalyzeRunCLI(unittest.TestCase):
             self.assertIn("discard_order_blindness: 1", buf.getvalue())
 
             # Replay mode filtered to seed 101, turn 1, player_main
+            replay_json = root / "replay_analysis.json"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = analyze_run.main(
@@ -677,12 +975,21 @@ class TestAnalyzeRunCLI(unittest.TestCase):
                         "--replay",
                         "--max-discard-cards",
                         "5",
+                        "--output-json",
+                        str(replay_json),
                     ]
                 )
             self.assertEqual(rc, 0)
             self.assertIn("Seed 101", buf.getvalue())
             self.assertIn("Legal Actions", buf.getvalue())
             self.assertIn("Chosen:", buf.getvalue())
+            replay_analysis = json.loads(replay_json.read_text(encoding="utf-8"))
+            self.assertEqual(
+                replay_analysis["replay_filters"],
+                {"turn": 1, "phase": "player_main"},
+            )
+            self.assertNotIn("turn", replay_analysis["filters"])
+            self.assertNotIn("phase", replay_analysis["filters"])
 
     def test_cli_validation_errors(self) -> None:
         err = io.StringIO()

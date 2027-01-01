@@ -284,14 +284,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "agent": args.agent,
                 "losses_only": args.losses_only,
                 "seeds": selected_seeds,
-                "turn": args.turn,
-                "phase": args.phase,
             },
             "aggregate": agg.to_dict(),
             "games": [d.to_dict() for d in game_diags],
             "comparison": comparison,
             "tag_summary": tag_summary,
         }
+        if args.replay:
+            payload["replay_filters"] = {
+                "turn": args.turn,
+                "phase": args.phase,
+            }
         out_path = Path(args.output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

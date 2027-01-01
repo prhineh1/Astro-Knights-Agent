@@ -44,9 +44,9 @@ from astro_knights_engine import (
 
 from .engine_adapter import EngineAdapter
 from .prompt_serializer import (
-    DecisionPrompt,
+    PruneResult,
+    prune_legal_actions,
     serialize_board_state,
-    serialize_decision_prompt,
 )
 
 DIAGNOSIS_SCHEMA_VERSION = "1"
@@ -233,7 +233,7 @@ class ReplayStep:
     pending_kind: str | None
     state: GameState
     legal_actions: tuple[Action, ...]
-    prompt: DecisionPrompt
+    pruned: PruneResult
     chosen_action_id: str
     chosen_action_label: str | None
     chosen_action_number: int | None
@@ -288,11 +288,11 @@ def _snapshot_turn(state: GameState) -> TurnProgressionPoint:
     )
 
 
-def _resolve_prompt_action_number(prompt: DecisionPrompt, action_id: str) -> int | None:
-    direct = prompt.action_id_to_number.get(action_id)
+def _resolve_pruned_action_number(pruned: PruneResult, action_id: str) -> int | None:
+    direct = pruned.action_id_to_number.get(action_id)
     if direct is not None:
         return direct
-    for item in prompt.actions:
+    for item in pruned.kept:
         if action_id in item.equivalent_action_ids:
             return item.number
     return None
@@ -311,7 +311,6 @@ def replay_game(
     turn_records: Sequence[dict[str, Any]],
     *,
     adapter: EngineAdapter | None = None,
-    max_discard_cards: int | None = None,
 ) -> ReplayResult:
     """Replay one logged game deterministically through ``EngineAdapter``.
 
@@ -465,13 +464,8 @@ def replay_game(
                 step_index=expected_idx,
             )
 
-        prompt = serialize_decision_prompt(
-            state,
-            legal,
-            max_discard_cards=max_discard_cards,
-            include_card_context=False,
-        )
-        chosen_number = _resolve_prompt_action_number(prompt, chosen_action_id)
+        pruned = prune_legal_actions(state, legal)
+        chosen_number = _resolve_pruned_action_number(pruned, chosen_action_id)
         if chosen_number is None and record.get("chosen_action_number") is not None:
             chosen_number = int(record["chosen_action_number"])
 
@@ -485,7 +479,7 @@ def replay_game(
                 pending_kind=actual_pending,
                 state=state,
                 legal_actions=tuple(legal),
-                prompt=prompt,
+                pruned=pruned,
                 chosen_action_id=chosen_action_id,
                 chosen_action_label=(
                     record.get("chosen_action_label") or chosen_action.label
@@ -608,7 +602,10 @@ def format_replay_step(
         )
         lines.append("")
 
-    lines.append(step.prompt.legal_actions_text)
+    action_lines = [f"Legal Actions (choose 1..{len(step.pruned.kept)}):"]
+    for item in step.pruned.kept:
+        action_lines.append(f"  {item.number}. {item.label}")
+    lines.append("\n".join(action_lines))
 
     flags: list[str] = []
     if step.used_fallback:
@@ -922,7 +919,36 @@ def compute_game_diagnostics(
     draw_discard_starter_before_upgraded = 0
     draw_discard_by_type: Counter[str] = Counter()
 
-    for step in replay.steps:
+    steps = replay.steps
+    # Precompute, for each step index inside a PLAYER_DRAW segment, the set of
+    # hand card instance_ids actually discarded via discard_hand: later in the
+    # same draw phase so keeping strong cards in hand is not flagged as a
+    # discard-order mistake.
+    later_discarded_hand_by_idx: list[set[str]] = [set() for _ in steps]
+    seg_idx = 0
+    while seg_idx < len(steps):
+        if steps[seg_idx].state.phase != TurnPhase.PLAYER_DRAW:
+            seg_idx += 1
+            continue
+        seg_turn = steps[seg_idx].turn
+        seg_start = seg_idx
+        while (
+            seg_idx < len(steps)
+            and steps[seg_idx].state.phase == TurnPhase.PLAYER_DRAW
+            and steps[seg_idx].turn == seg_turn
+        ):
+            seg_idx += 1
+        seen_later: set[str] = set()
+        for pos in range(seg_idx - 1, seg_start - 1, -1):
+            later_discarded_hand_by_idx[pos] = set(seen_later)
+            s = steps[pos]
+            if (
+                s.state.pending_resolution is None
+                and s.chosen_action_id.startswith("discard_hand:")
+            ):
+                seen_later.add(s.chosen_action_id.split(":", 1)[1])
+
+    for step_pos, step in enumerate(steps):
         state = step.state
         player = state.players[0]
         hw = state.homeworld
@@ -967,21 +993,23 @@ def compute_game_diagnostics(
             if wasted > max_wasted_energy:
                 max_wasted_energy = wasted
 
-        # Missed combo / charge timing
-        if state.phase == TurnPhase.PLAYER_MAIN and state.pending_resolution is None:
+        # Missed combo / charge timing: ending PLAYER_MAIN while Full Power ability is legal
+        if (
+            aid == "end_main_phase"
+            and state.phase == TurnPhase.PLAYER_MAIN
+            and state.pending_resolution is None
+        ):
             if (
                 player.power >= player.max_power
                 and player.health < player.max_health
                 and not player.is_exhausted
                 and "activate_hero_ability" in legal_ids
-                and aid != "activate_hero_ability"
             ):
                 silas_skipped += 1
             if (
                 hw.power >= hw.max_power
                 and len(player.equipped_weapons) > 0
                 and "activate_homeworld_ability" in legal_ids
-                and aid != "activate_homeworld_ability"
             ):
                 ylong_skipped += 1
 
@@ -993,10 +1021,10 @@ def compute_game_diagnostics(
         # Unfired equipped weapons at end of Attack Phase
         if aid == "end_attack_phase" and state.phase == TurnPhase.PLAYER_ATTACK:
             attack_phases_ended += 1
-            has_legal_attack = any(lid.startswith("attack_weapon:") for lid in legal_ids)
-            if has_legal_attack and player.equipped_weapons:
+            legal_attacks = sum(1 for lid in legal_ids if lid.startswith("attack_weapon:"))
+            if legal_attacks > 0:
                 end_attack_with_unfired += 1
-                unfired_weapons_total += len(player.equipped_weapons)
+                unfired_weapons_total += legal_attacks
 
         # Draw-phase discard ordering under the no-shuffle rule
         if (
@@ -1005,22 +1033,31 @@ def compute_game_diagnostics(
             and aid.startswith(("discard_played:", "discard_hand:"))
         ):
             draw_discard_decisions += 1
-            if len(step.prompt.actions) > 1:
+            is_hand_discard = aid.startswith("discard_hand:")
+            action_prefix = "discard_hand:" if is_hand_discard else "discard_played:"
+            discard_prompt_actions = [
+                a
+                for a in step.pruned.kept
+                if a.action.action_id.startswith(("discard_played:", "discard_hand:"))
+            ]
+            if len(discard_prompt_actions) > 1:
                 draw_discard_nontrivial += 1
                 card_map = _player_card_by_instance_id(state)
                 chosen_inst_id = aid.split(":", 1)[1]
                 chosen_card = card_map.get(chosen_inst_id)
                 if chosen_card is not None:
                     draw_discard_by_type[chosen_card.card_type.value] += 1
+                    later_hand_ids = later_discarded_hand_by_idx[step_pos]
                     alt_cards: list[CardInstance] = []
                     for alt_id in legal_ids:
-                        if alt_id == aid:
+                        if alt_id == aid or not alt_id.startswith(action_prefix):
                             continue
-                        if alt_id.startswith(("discard_played:", "discard_hand:")):
-                            alt_inst = alt_id.split(":", 1)[1]
-                            alt_card = card_map.get(alt_inst)
-                            if alt_card is not None:
-                                alt_cards.append(alt_card)
+                        alt_inst = alt_id.split(":", 1)[1]
+                        if is_hand_discard and alt_inst not in later_hand_ids:
+                            continue
+                        alt_card = card_map.get(alt_inst)
+                        if alt_card is not None:
+                            alt_cards.append(alt_card)
                     if any(ac.cost > chosen_card.cost for ac in alt_cards):
                         draw_discard_lower_before_higher += 1
                     if chosen_card.card_id in STARTER_FILLER_CARD_IDS and any(
@@ -1372,8 +1409,16 @@ def validate_tag_data(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Tag entry {idx} must be a JSON object.")
         if "agent_name" not in entry or "seed" not in entry:
             raise ValueError(f"Tag entry {idx} must include 'agent_name' and 'seed'.")
-        agent_name = str(entry["agent_name"])
-        seed = int(entry["seed"])
+        raw_agent_name = entry["agent_name"]
+        if not isinstance(raw_agent_name, str) or not raw_agent_name:
+            raise ValueError(
+                f"Tag entry {idx} field 'agent_name' must be a non-empty string."
+            )
+        raw_seed = entry["seed"]
+        if not isinstance(raw_seed, int) or isinstance(raw_seed, bool):
+            raise ValueError(f"Tag entry {idx} field 'seed' must be an integer.")
+        agent_name = raw_agent_name
+        seed = raw_seed
         key = (agent_name, seed)
         if key in seen_keys:
             raise ValueError(f"Duplicate tag entry for agent={agent_name!r}, seed={seed}.")
@@ -1578,7 +1623,13 @@ def format_diagnostics_report(
             f"losses_where_ref_won={len(ref_losses)}"
         )
         if ref_losses:
-            seeds_str = ", ".join(str(item["seed"]) for item in ref_losses)
+            multiple_agents = len({item["agent_name"] for item in ref_losses}) > 1
+            if multiple_agents:
+                seeds_str = ", ".join(
+                    f"{item['seed']} ({item['agent_name']})" for item in ref_losses
+                )
+            else:
+                seeds_str = ", ".join(str(item["seed"]) for item in ref_losses)
             lines.append(f"  Priority review seeds (lost while ref won): {seeds_str}")
 
     if tag_summary is not None:
