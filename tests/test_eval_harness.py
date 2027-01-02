@@ -885,7 +885,122 @@ class TestRunEvalCLI(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_agent_factory("llm", model="m", client=mock_client, max_discard_cards=0)
         with self.assertRaises(ValueError):
+            build_agent_factory("llm", model="m", client=mock_client, few_shot_mode="invalid")
+        with self.assertRaises(ValueError):
             LLMAgent(mock_client, max_discard_cards=0)
+
+    def test_cli_few_shot_and_system_prompt_file_wiring_and_metadata(self) -> None:
+        few_shot_path = Path(__file__).resolve().parent.parent / "data" / "few_shot_v1.json"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sp_path = Path(tmpdir) / "custom_sys.txt"
+            sp_path.write_text("Custom tactical system prompt.", encoding="utf-8")
+            out_dir = Path(tmpdir) / "out"
+            captured_calls: list[dict] = []
+
+            def _fake_generate(self, prompt, *, response_schema, system_prompt=None, schema_name="astro_knights_decision", few_shot_messages=None):
+                captured_calls.append(
+                    {
+                        "system_prompt": system_prompt,
+                        "few_shot_count": len(few_shot_messages) // 2 if few_shot_messages else 0,
+                    }
+                )
+                return LLMResponse(
+                    raw_text='{"action_id": 1, "reasoning": "ok"}',
+                    latency_ms=1.0,
+                )
+
+            with patch.dict(
+                "os.environ",
+                {"ASTRO_KNIGHTS_LLM_API_KEY": "k", "ASTRO_KNIGHTS_LLM_MODEL": "test-fs"},
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    new=_fake_generate,
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "10",
+                                "--few-shot",
+                                str(few_shot_path),
+                                "--few-shot-mode",
+                                "phase",
+                                "--system-prompt-file",
+                                str(sp_path),
+                                "--output-dir",
+                                str(out_dir),
+                            ]
+                        )
+            self.assertEqual(code, 0)
+            self.assertTrue(captured_calls)
+            self.assertEqual(captured_calls[0]["system_prompt"], "Custom tactical system prompt.")
+            self.assertEqual(captured_calls[0]["few_shot_count"], 6)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            meta = summary["agents"][0]["metadata"]
+            self.assertEqual(meta["few_shot_id"], "astro-knights-step-3-1-tactical")
+            self.assertEqual(meta["few_shot_version"], "v1")
+            self.assertEqual(meta["few_shot_count"], 10)
+            self.assertEqual(meta["few_shot_mode"], "phase")
+            self.assertEqual(meta["few_shot_path"], str(few_shot_path))
+            self.assertTrue(meta["system_prompt_id"].startswith("custom_sys.txt:"))
+            self.assertEqual(meta["system_prompt_file"], str(sp_path))
+
+            # Missing/empty system prompt file, missing few-shot file, or
+            # --few-shot-mode without --few-shot exits with code 2.
+            empty_sp = Path(tmpdir) / "empty.txt"
+            empty_sp.write_text("   \n", encoding="utf-8")
+            for bad_args in (
+                ["--agent", "llm", "--model", "m", "--allow-empty-api-key", "--few-shot", str(Path(tmpdir) / "nope.json")],
+                ["--agent", "llm", "--model", "m", "--allow-empty-api-key", "--few-shot-mode", "phase"],
+                ["--agent", "llm", "--model", "m", "--allow-empty-api-key", "--few-shot-mode", "static"],
+                ["--agent", "llm", "--model", "m", "--allow-empty-api-key", "--system-prompt-file", str(Path(tmpdir) / "nope.txt")],
+                ["--agent", "llm", "--model", "m", "--allow-empty-api-key", "--system-prompt-file", str(empty_sp)],
+            ):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    bad_code = run_eval.main(bad_args)
+                self.assertEqual(bad_code, 2, f"Expected exit code 2 for {bad_args}")
+
+            # Omitting --few-shot-mode with --few-shot defaults to "static".
+            default_out = Path(tmpdir) / "out_default_mode"
+            with patch.dict(
+                "os.environ",
+                {"ASTRO_KNIGHTS_LLM_API_KEY": "k", "ASTRO_KNIGHTS_LLM_MODEL": "test-fs"},
+                clear=True,
+            ):
+                with patch(
+                    "astro_knights_agent.eval_harness.OpenAICompatibleLLMClient.generate",
+                    new=_fake_generate,
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        default_code = run_eval.main(
+                            [
+                                "--agent",
+                                "llm",
+                                "--seeds",
+                                "101",
+                                "--max-steps",
+                                "10",
+                                "--few-shot",
+                                str(few_shot_path),
+                                "--output-dir",
+                                str(default_out),
+                            ]
+                        )
+            self.assertEqual(default_code, 0)
+            default_summary = json.loads(
+                (default_out / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                default_summary["agents"][0]["metadata"]["few_shot_mode"],
+                "static",
+            )
 
     def test_format_engine_header_distinguishes_installed_pinned_and_editable(self) -> None:
         pinned = "ee8056a353e900d634eeac2bdab1332f11817052b74245f0bd2bda97602ab6e2"

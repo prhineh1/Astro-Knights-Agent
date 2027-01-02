@@ -42,7 +42,19 @@ from astro_knights_engine import (
 )
 
 from .engine_adapter import EngineAdapter
-from .llm_agent import DecisionTrace, LLMAgent, TelemetrySummary, summarize_traces
+from .few_shot import (
+    FewShotDataset,
+    FewShotExample,
+    SUPPORTED_FEW_SHOT_MODES,
+    load_few_shot_dataset,
+)
+from .llm_agent import (
+    DEFAULT_SYSTEM_PROMPT,
+    DecisionTrace,
+    LLMAgent,
+    TelemetrySummary,
+    summarize_traces,
+)
 from .llm_client import (
     LLMClient,
     OpenAICompatibleLLMClient,
@@ -1135,6 +1147,9 @@ def build_agent_factory(
     include_card_context: bool = True,
     max_discard_cards: int | None = None,
     strip_markdown_fences: bool = False,
+    system_prompt: str | None = None,
+    few_shot: FewShotDataset | Sequence[FewShotExample] | str | Path | None = None,
+    few_shot_mode: str = "static",
     allow_empty_api_key: bool = False,
     client: LLMClient | None = None,
 ) -> tuple[str, AgentFactory, str | None]:
@@ -1146,6 +1161,39 @@ def build_agent_factory(
         raise ValueError(
             f"max_discard_cards must be >= 1 or None, got {max_discard_cards}"
         )
+    normalized_few_shot_mode = (
+        few_shot_mode.strip().lower() if isinstance(few_shot_mode, str) else ""
+    )
+    if normalized_few_shot_mode not in SUPPORTED_FEW_SHOT_MODES:
+        raise ValueError(
+            f"Unsupported few_shot_mode {few_shot_mode!r}. "
+            f"Expected one of: {', '.join(SUPPORTED_FEW_SHOT_MODES)}."
+        )
+    if system_prompt is not None and not isinstance(system_prompt, str):
+        raise ValueError(
+            f"system_prompt must be a string or None, got {type(system_prompt).__name__}."
+        )
+    resolved_system_prompt = (
+        system_prompt if system_prompt is not None else DEFAULT_SYSTEM_PROMPT
+    )
+    resolved_few_shot: FewShotDataset | Sequence[FewShotExample] | None
+    if few_shot is None:
+        resolved_few_shot = None
+    elif isinstance(few_shot, (str, Path)):
+        resolved_few_shot = load_few_shot_dataset(few_shot)
+    elif isinstance(few_shot, FewShotDataset):
+        resolved_few_shot = few_shot
+    elif isinstance(few_shot, (bytes,)) or not isinstance(few_shot, Sequence):
+        raise ValueError(
+            "few_shot must be a FewShotDataset, sequence of FewShotExample, path, or None."
+        )
+    else:
+        for idx, ex in enumerate(few_shot):
+            if not isinstance(ex, FewShotExample):
+                raise ValueError(
+                    f"few_shot[{idx}] must be a FewShotExample, got {type(ex).__name__}."
+                )
+        resolved_few_shot = tuple(few_shot)
     if key == "random":
         return "random", (lambda seed: RandomAgent(seed=seed, name="random")), None
     if key == "heuristic":
@@ -1176,6 +1224,9 @@ def build_agent_factory(
                 resolved_client,
                 name=display_name,
                 max_retries=max_retries,
+                system_prompt=resolved_system_prompt,
+                few_shot_examples=resolved_few_shot,
+                few_shot_mode=normalized_few_shot_mode,
                 include_card_context=include_card_context,
                 max_discard_cards=max_discard_cards,
                 strip_markdown_fences=strip_markdown_fences,
