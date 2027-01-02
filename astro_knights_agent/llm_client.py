@@ -121,10 +121,10 @@ def validate_few_shot_messages(
             raise ValueError(
                 f"few_shot_messages[{idx}] must have role {expected_role!r}, got {role!r}."
             )
-        if not isinstance(content, str):
+        if not isinstance(content, str) or not content.strip():
             raise ValueError(
-                f"few_shot_messages[{idx}]['content'] must be a string, "
-                f"got {type(content).__name__}."
+                f"few_shot_messages[{idx}]['content'] must be a non-empty string, "
+                f"got {content!r}."
             )
         extra_keys = sorted(set(entry.keys()) - {"role", "content"})
         if extra_keys:

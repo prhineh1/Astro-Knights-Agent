@@ -75,7 +75,7 @@ python scripts/run_eval.py --agent llm --base-url http://localhost:11434/v1 \
 | `--no-card-context` | flag | `False` | Disable verbatim card-text and rules RAG injection for `--agent llm` (ablation mode). |
 | `--max-discard-cards` | `int` (`>= 1`) | unset | Optional cap on discard-pile entries included in the serialized prompt. |
 | `--few-shot` | path | unset | Path to a versioned few-shot JSON dataset (e.g. `data/few_shot_v1.json`) injected as `user`/`assistant` prefix turns for `--agent llm`. |
-| `--few-shot-mode` | `static`, `phase` | `static` | Few-shot selection mode: `static` sends all examples as a fixed KV-cacheable prefix; `phase` filters by current `phase` and `pending_kind`. |
+| `--few-shot-mode` | `static`, `phase` | `static` (with `--few-shot`) | Few-shot selection mode: `static` sends all examples as a fixed KV-cacheable prefix; `phase` filters by current `phase` and `pending_kind`. Requires `--few-shot`. |
 | `--system-prompt-file` | path | unset | Path to a UTF-8 text file overriding the default system prompt for `--agent llm`. |
 | `--allow-empty-api-key` | flag | `False` | Allow an empty API key for local OpenAI-compatible endpoints (e.g. Ollama, vLLM). |
 | `--output-dir` | path | unset | Directory to write `summary.json`, `games.jsonl`, and `turns.jsonl`. |
@@ -190,7 +190,11 @@ python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o --loss
 
 `data/few_shot_v1.json` stores 10 curated, schema-validated tactical turns targeting the top Step 3.1 failure modes (early Fuel/Weapon investment over empty slots, playing hand Fuel before spending energy, Silas Full Power heal timing vs. full HP/exhaustion, Ylong-boosted and lethal Droid targeting over Boss chipping, Boss `boss_or` slot-loss evaluation, and no-shuffle `player_draw` discard ordering) with varied `action_id` indices (`1..6`) to counter Choice-#1 positional bias.
 
-Each example uses the exact `serialize_decision_prompt` user format and strict JSON assistant target (`{"action_id": <int>, "reasoning": "<str>"}`). Few-shot metadata (`few_shot_id`, `few_shot_version`, `few_shot_count`, `few_shot_mode`, `few_shot_path`, `system_prompt_id`, `system_prompt_file`) is recorded in `summary.json` `metadata` for reproducible comparisons:
+Each example uses the exact `serialize_decision_prompt` user format and strict JSON assistant target (`{"action_id": <int>, "reasoning": "<str>"}`). Because each example embeds the full verbatim `Card & Rules Reference` block, prompt size is approximately ~83k chars (~21k tokens) in `static` mode and ~49k chars (~12.4k tokens) for `player_main` in `phase` mode (before the live turn prompt and output/reasoning tokens). When running local models on `llama-server` (e.g., `gemma-4-E2B_q4_0-it`), configure `-c >= 32768` for `static` mode, or use `--few-shot-mode phase` to reduce context usage. If `dev` runs hit latency or context pressure, consider evaluating a compact/deduplicated RAG variant.
+
+In `phase` mode, `choose_damage_target` examples leave `phase: null` so both Droid-vs-Boss targeting demonstrations apply across `player_main` (Ylong/Tech damage) and `player_attack`. Note that non-pending `player_attack` turns and `player_main` pending resolutions other than `choose_damage_target` currently select zero examples in `phase` mode.
+
+Few-shot metadata (`few_shot_id`, `few_shot_version`, `few_shot_count`, `few_shot_mode`, `few_shot_path`, `system_prompt_id`, `system_prompt_file`) is recorded in `summary.json` `metadata` for reproducible comparisons:
 
 ```bash
 # Re-run dev suite with static KV-cached few-shot prefix

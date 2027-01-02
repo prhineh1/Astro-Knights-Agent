@@ -16,17 +16,31 @@ Supports:
 from __future__ import annotations
 
 from collections.abc import Sequence
+import copy
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
 from typing import Any
 
+from astro_knights_engine import TurnPhase
+
 FEW_SHOT_SCHEMA_VERSION = "1"
 SUPPORTED_FEW_SHOT_MODES: tuple[str, ...] = ("static", "phase")
 
 _REQUIRED_RESPONSE_KEYS: frozenset[str] = frozenset({"action_id", "reasoning"})
-_LEGAL_HEADER_RE = re.compile(r"^Legal Actions \(choose 1\.\.(\d+)\):$", re.MULTILINE)
+_ALLOWED_DATASET_KEYS: frozenset[str] = frozenset(
+    {"schema_version", "id", "version", "description", "examples"}
+)
+_ALLOWED_EXAMPLE_KEYS: frozenset[str] = frozenset(
+    {"id", "prompt", "response", "phase", "pending_kind", "failure_mode", "source"}
+)
+_VALID_TURN_PHASES: frozenset[str] = frozenset(phase.value for phase in TurnPhase)
+_LEGAL_HEADER_RE = re.compile(r"^Legal Actions \(choose 1\.\.(\d+)\):\r?$", re.MULTILINE)
+_PROMPT_PHASE_RE = re.compile(
+    r"^Turn\s+\d+\s+\|\s+Phase:\s+([^\s|]+)\s+\|", re.MULTILINE
+)
+_PROMPT_PENDING_RE = re.compile(r"^Pending\s+\[([^\]]+)\]\s+\(", re.MULTILINE)
 _NUMBERED_LINE_RE = re.compile(r"^\s+(\d+)\.\s+.+$")
 
 
@@ -55,6 +69,27 @@ def _optional_non_empty_str(value: Any, field_name: str) -> str | None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name} must be a non-empty string or null.")
     return value.strip()
+
+
+def _parse_prompt_header(prompt: str) -> tuple[str | None, str | None]:
+    """Extract optional ``(phase, pending_kind)`` from a serialized prompt header."""
+    phase_match = _PROMPT_PHASE_RE.search(prompt)
+    prompt_phase = phase_match.group(1) if phase_match is not None else None
+    pending_match = _PROMPT_PENDING_RE.search(prompt)
+    prompt_pending = pending_match.group(1) if pending_match is not None else None
+    return prompt_phase, prompt_pending
+
+
+def _validate_unexpected_keys(
+    obj: dict[str, Any],
+    allowed: frozenset[str],
+    context: str,
+) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if extra:
+        raise ValueError(
+            f"{context} has unexpected key(s): {', '.join(extra)}."
+        )
 
 
 def parse_prompt_legal_action_numbers(prompt: str) -> tuple[int, ...]:
@@ -185,7 +220,7 @@ class FewShotExample:
         if self.failure_mode is not None:
             payload["failure_mode"] = self.failure_mode
         if self.source is not None:
-            payload["source"] = dict(self.source)
+            payload["source"] = copy.deepcopy(self.source)
         return payload
 
 
@@ -297,6 +332,7 @@ def validate_few_shot_data(data: Any) -> FewShotDataset:
         raise ValueError(
             f"Few-shot dataset must be a JSON object, got {type(data).__name__}."
         )
+    _validate_unexpected_keys(data, _ALLOWED_DATASET_KEYS, "Few-shot dataset")
 
     schema_version = _require_non_empty_str(
         data.get("schema_version"), "schema_version"
@@ -322,6 +358,9 @@ def validate_few_shot_data(data: Any) -> FewShotDataset:
             raise ValueError(
                 f"Few-shot examples[{idx}] must be an object, got {type(entry).__name__}."
             )
+        _validate_unexpected_keys(
+            entry, _ALLOWED_EXAMPLE_KEYS, f"Few-shot examples[{idx}]"
+        )
         example_id = _require_non_empty_str(
             entry.get("id"), f"examples[{idx}].id"
         ).strip()
@@ -347,6 +386,35 @@ def validate_few_shot_data(data: Any) -> FewShotDataset:
             entry.get("failure_mode"), f"examples[{idx}].failure_mode"
         )
 
+        prompt_phase, prompt_pending_kind = _parse_prompt_header(prompt)
+        if phase is not None:
+            if phase not in _VALID_TURN_PHASES:
+                raise ValueError(
+                    f"examples[{idx}].phase {phase!r} is not a valid TurnPhase "
+                    f"(expected one of: {', '.join(sorted(_VALID_TURN_PHASES))})."
+                )
+            if prompt_phase is not None and phase != prompt_phase:
+                raise ValueError(
+                    f"examples[{idx}].phase {phase!r} does not match prompt "
+                    f"header phase {prompt_phase!r}."
+                )
+        if pending_kind is not None:
+            if prompt_pending_kind is not None and pending_kind != prompt_pending_kind:
+                raise ValueError(
+                    f"examples[{idx}].pending_kind {pending_kind!r} does not match "
+                    f"prompt header pending_kind {prompt_pending_kind!r}."
+                )
+            if prompt_phase is not None and prompt_pending_kind is None:
+                raise ValueError(
+                    f"examples[{idx}].pending_kind {pending_kind!r} is set, "
+                    "but the prompt header has no Pending [...] section."
+                )
+        elif prompt_pending_kind is not None:
+            raise ValueError(
+                f"examples[{idx}].pending_kind is null, but prompt header "
+                f"declares Pending [{prompt_pending_kind}]."
+            )
+
         raw_source = entry.get("source")
         if raw_source is not None:
             if not isinstance(raw_source, dict):
@@ -359,7 +427,7 @@ def validate_few_shot_data(data: Any) -> FewShotDataset:
                 raise ValueError(
                     f"examples[{idx}].source must be strictly JSON-serializable: {exc}"
                 ) from exc
-            source: dict[str, Any] | None = dict(raw_source)
+            source: dict[str, Any] | None = copy.deepcopy(raw_source)
         else:
             source = None
 

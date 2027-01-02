@@ -31,6 +31,24 @@ _SAMPLE_PROMPT = (
     "  3. Option C"
 )
 
+_SAMPLE_DRAW_PROMPT = (
+    "Turn 1 | Phase: player_draw | Active: player_1 | Mode: solo (normal)\n\n"
+    "Legal Actions (choose 1..3):\n"
+    "  1. Option A\n"
+    "  2. Option B\n"
+    "  3. Option C"
+)
+
+_SAMPLE_PENDING_PROMPT = (
+    "Turn 1 | Phase: player_main | Active: player_1 | Mode: solo (normal)\n"
+    "Pending [choose_damage_target] (source: blaster, return: player_main): "
+    "Choose a target to deal 1 damage.\n\n"
+    "Legal Actions (choose 1..3):\n"
+    "  1. Option A\n"
+    "  2. Option B\n"
+    "  3. Option C"
+)
+
 
 def _valid_dataset_dict() -> dict:
     return {
@@ -44,7 +62,7 @@ def _valid_dataset_dict() -> dict:
                 "phase": "player_main",
                 "pending_kind": None,
                 "failure_mode": "over_buying_damage_vs_economy",
-                "source": {"seed": 1, "step_index": 0},
+                "source": {"seed": 1, "step_index": 0, "nested": {"k": "v"}},
                 "prompt": _SAMPLE_PROMPT,
                 "response": '{"action_id": 2, "reasoning": "Pick option B."}',
             },
@@ -53,7 +71,7 @@ def _valid_dataset_dict() -> dict:
                 "phase": "player_draw",
                 "pending_kind": None,
                 "failure_mode": "discard_order_blindness",
-                "prompt": _SAMPLE_PROMPT,
+                "prompt": _SAMPLE_DRAW_PROMPT,
                 "response": '{"action_id": 3, "reasoning": "Pick option C."}',
             },
         ],
@@ -87,6 +105,31 @@ class TestFewShotV1Artifact(unittest.TestCase):
         choice_one_count = sum(1 for aid in action_ids if aid == 1)
         self.assertLess(choice_one_count / len(action_ids), 0.5)
 
+        # Verify both choose_damage_target examples are unpinned by phase.
+        dmg_examples = [
+            ex for ex in dataset.examples if ex.pending_kind == "choose_damage_target"
+        ]
+        self.assertEqual(len(dmg_examples), 2)
+        for ex in dmg_examples:
+            self.assertIsNone(ex.phase)
+        self.assertEqual(
+            len(
+                dataset.select(
+                    mode="phase",
+                    phase="player_attack",
+                    pending_kind="choose_damage_target",
+                )
+            ),
+            2,
+        )
+
+        # Verify rules wording fix in silas_skip_heal_at_full_hp.
+        skip_full = next(
+            ex for ex in dataset.examples if ex.id == "silas_skip_heal_at_full_hp"
+        )
+        self.assertIn("gaining a 3-cost weapon", skip_full.reasoning)
+        self.assertNotIn("equipping a 3-cost weapon", skip_full.reasoning)
+
         for ex in dataset.examples:
             with self.subTest(example_id=ex.id):
                 self.assertIn("Turn ", ex.prompt)
@@ -118,6 +161,10 @@ class TestFewShotValidation(unittest.TestCase):
 
     def test_parse_prompt_legal_action_numbers_errors(self) -> None:
         self.assertEqual(parse_prompt_legal_action_numbers(_SAMPLE_PROMPT), (1, 2, 3))
+        self.assertEqual(
+            parse_prompt_legal_action_numbers(_SAMPLE_PROMPT.replace("\n", "\r\n")),
+            (1, 2, 3),
+        )
         for bad in (
             "no legal header here",
             "Legal Actions (choose 1..0):\n",
@@ -199,11 +246,62 @@ class TestFewShotValidation(unittest.TestCase):
                 "empty_phase",
                 _mutated(lambda d: d["examples"][0].update({"phase": ""})),
             ),
+            (
+                "unexpected_dataset_key",
+                _mutated(lambda d: d.update({"extraKey": 123})),
+            ),
+            (
+                "unexpected_example_key",
+                _mutated(lambda d: d["examples"][0].update({"pendingKind": "boss_or"})),
+            ),
+            (
+                "invalid_turn_phase",
+                _mutated(lambda d: d["examples"][0].update({"phase": "player_mian"})),
+            ),
+            (
+                "mismatched_phase_header",
+                _mutated(lambda d: d["examples"][0].update({"phase": "player_attack"})),
+            ),
+            (
+                "pending_kind_on_non_pending_prompt",
+                _mutated(
+                    lambda d: d["examples"][0].update(
+                        {"pending_kind": "choose_damage_target"}
+                    )
+                ),
+            ),
+            (
+                "mismatched_pending_kind_header",
+                _mutated(
+                    lambda d: d["examples"][0].update(
+                        {"prompt": _SAMPLE_PENDING_PROMPT, "pending_kind": "boss_or"}
+                    )
+                ),
+            ),
+            (
+                "missing_pending_kind_for_pending_prompt",
+                _mutated(
+                    lambda d: d["examples"][0].update(
+                        {"prompt": _SAMPLE_PENDING_PROMPT, "pending_kind": None}
+                    )
+                ),
+            ),
         ]
         for label, payload in bad_cases:
             with self.subTest(case=label):
                 with self.assertRaises(ValueError):
                     validate_few_shot_data(payload)
+
+    def test_source_is_deep_copied(self) -> None:
+        payload = _valid_dataset_dict()
+        dataset = validate_few_shot_data(payload)
+        payload["examples"][0]["source"]["nested"]["k"] = "mutated_input"
+        assert dataset.examples[0].source is not None
+        self.assertEqual(dataset.examples[0].source["nested"]["k"], "v")
+
+        exported = dataset.to_dict()
+        exported["examples"][0]["source"]["nested"]["k"] = "mutated_export"
+        self.assertEqual(dataset.examples[0].source["nested"]["k"], "v")
 
     def test_load_few_shot_dataset_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -307,6 +405,14 @@ class TestFewShotSelectionAndMessages(unittest.TestCase):
             [
                 {"role": "user", "content": 123},
                 {"role": "assistant", "content": "ok"},
+            ],
+            [
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": "ok"},
+            ],
+            [
+                {"role": "user", "content": "ok"},
+                {"role": "assistant", "content": "   \n"},
             ],
             [
                 {"role": "user", "content": "ok", "name": "extra"},

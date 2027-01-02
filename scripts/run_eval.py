@@ -204,10 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--few-shot-mode",
         choices=SUPPORTED_FEW_SHOT_MODES,
-        default="static",
+        default=None,
         help=(
             "Selection mode for --few-shot: 'static' (all examples as a fixed prefix "
-            "for KV-cache reuse, default) or 'phase' (filter by phase/pending kind)."
+            "for KV-cache reuse, default when --few-shot is set) or 'phase' "
+            "(filter by phase/pending kind). Requires --few-shot."
         ),
     )
     parser.add_argument(
@@ -292,10 +293,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved_response_format = args.response_format
         resolved_extra_body = parsed_extra_body
 
-        few_shot_dataset = (
-            load_few_shot_dataset(args.few_shot) if args.few_shot is not None else None
-        )
-        few_shot_mode = args.few_shot_mode if few_shot_dataset is not None else None
+        if args.few_shot is None:
+            if args.few_shot_mode is not None:
+                raise ValueError("--few-shot-mode requires --few-shot.")
+            few_shot_dataset = None
+            few_shot_mode = None
+        else:
+            few_shot_dataset = load_few_shot_dataset(args.few_shot)
+            few_shot_mode = args.few_shot_mode or "static"
 
         custom_system_prompt: str | None = None
         system_prompt_id = "default"
@@ -329,7 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strip_markdown_fences=args.strip_markdown_fences,
                 system_prompt=custom_system_prompt,
                 few_shot=few_shot_dataset,
-                few_shot_mode=args.few_shot_mode,
+                few_shot_mode=few_shot_mode or "static",
                 allow_empty_api_key=args.allow_empty_api_key,
             )
             agent_specs.append(spec)
