@@ -18,17 +18,21 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import copy
+import hashlib
+from pathlib import Path
 import sys
 
 from astro_knights_agent import (
     LLMAgent,
     SEED_SUITE_VERSION,
     SEED_SUITES,
+    SUPPORTED_FEW_SHOT_MODES,
     SUPPORTED_RESPONSE_FORMATS,
     build_agent_factory,
     compare_agents,
     format_comparison_table,
     get_engine_info,
+    load_few_shot_dataset,
     resolve_seeds,
     write_eval_artifacts,
 )
@@ -189,6 +193,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional cap on discard-pile entries shown in the prompt.",
     )
     parser.add_argument(
+        "--few-shot",
+        type=str,
+        default=None,
+        help=(
+            "Path to a versioned few-shot JSON dataset (e.g. data/few_shot_v1.json) "
+            "to inject as user/assistant prefix turns for --agent llm."
+        ),
+    )
+    parser.add_argument(
+        "--few-shot-mode",
+        choices=SUPPORTED_FEW_SHOT_MODES,
+        default="static",
+        help=(
+            "Selection mode for --few-shot: 'static' (all examples as a fixed prefix "
+            "for KV-cache reuse, default) or 'phase' (filter by phase/pending kind)."
+        ),
+    )
+    parser.add_argument(
+        "--system-prompt-file",
+        type=str,
+        default=None,
+        help="Path to a UTF-8 text file overriding the default system prompt for --agent llm.",
+    )
+    parser.add_argument(
         "--allow-empty-api-key",
         action="store_true",
         help="Allow empty API key for local OpenAI-compatible endpoints (e.g. Ollama/vLLM).",
@@ -264,6 +292,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved_response_format = args.response_format
         resolved_extra_body = parsed_extra_body
 
+        few_shot_dataset = (
+            load_few_shot_dataset(args.few_shot) if args.few_shot is not None else None
+        )
+        few_shot_mode = args.few_shot_mode if few_shot_dataset is not None else None
+
+        custom_system_prompt: str | None = None
+        system_prompt_id = "default"
+        system_prompt_file: str | None = None
+        if args.system_prompt_file is not None:
+            sp_path = Path(args.system_prompt_file)
+            custom_system_prompt = sp_path.read_text(encoding="utf-8")
+            if not custom_system_prompt.strip():
+                raise ValueError(
+                    f"System prompt file {sp_path} must not be empty."
+                )
+            digest = hashlib.sha256(custom_system_prompt.encode("utf-8")).hexdigest()[:12]
+            system_prompt_id = f"{sp_path.name}:{digest}"
+            system_prompt_file = str(sp_path)
+
         agent_specs = []
         for agent_name in agent_names:
             spec = build_agent_factory(
@@ -280,6 +327,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_card_context=not args.no_card_context,
                 max_discard_cards=args.max_discard_cards,
                 strip_markdown_fences=args.strip_markdown_fences,
+                system_prompt=custom_system_prompt,
+                few_shot=few_shot_dataset,
+                few_shot_mode=args.few_shot_mode,
                 allow_empty_api_key=args.allow_empty_api_key,
             )
             agent_specs.append(spec)
@@ -297,7 +347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             if llm_client.extra_body
                             else None
                         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -311,6 +361,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "response_format": resolved_response_format,
         "extra_body": resolved_extra_body,
         "strip_markdown_fences": args.strip_markdown_fences,
+        "few_shot_id": few_shot_dataset.id if few_shot_dataset is not None else None,
+        "few_shot_version": few_shot_dataset.version if few_shot_dataset is not None else None,
+        "few_shot_count": len(few_shot_dataset.examples) if few_shot_dataset is not None else None,
+        "few_shot_mode": few_shot_mode,
+        "few_shot_path": str(args.few_shot) if args.few_shot is not None else None,
+        "system_prompt_id": system_prompt_id,
+        "system_prompt_file": system_prompt_file,
     }
 
     results = compare_agents(

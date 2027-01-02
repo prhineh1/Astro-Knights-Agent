@@ -25,6 +25,13 @@ from typing import Any
 
 from astro_knights_engine import Action, GameState
 
+from .few_shot import (
+    FewShotDataset,
+    FewShotExample,
+    SUPPORTED_FEW_SHOT_MODES,
+    format_few_shot_messages,
+    select_few_shot_examples,
+)
 from .llm_client import (
     LLMClient,
     LLMClientError,
@@ -579,6 +586,8 @@ class LLMAgent:
         name: str = "llm",
         max_retries: int = 2,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        few_shot_examples: FewShotDataset | Sequence[FewShotExample] | None = None,
+        few_shot_mode: str = "static",
         include_card_context: bool = True,
         max_discard_cards: int | None = None,
         strip_markdown_fences: bool = False,
@@ -593,11 +602,42 @@ class LLMAgent:
             )
         if not name or not name.strip():
             raise ValueError("name must be a non-empty string.")
+        if not isinstance(system_prompt, str):
+            raise ValueError(
+                f"system_prompt must be a string, got {type(system_prompt).__name__}."
+            )
+        normalized_mode = few_shot_mode.strip().lower() if isinstance(few_shot_mode, str) else ""
+        if normalized_mode not in SUPPORTED_FEW_SHOT_MODES:
+            raise ValueError(
+                f"Unsupported few_shot_mode {few_shot_mode!r}. "
+                f"Expected one of: {', '.join(SUPPORTED_FEW_SHOT_MODES)}."
+            )
+        resolved_examples: tuple[FewShotExample, ...]
+        if few_shot_examples is None:
+            resolved_examples = ()
+        elif isinstance(few_shot_examples, FewShotDataset):
+            resolved_examples = few_shot_examples.examples
+        elif isinstance(few_shot_examples, (str, bytes)) or not isinstance(
+            few_shot_examples, Sequence
+        ):
+            raise ValueError(
+                "few_shot_examples must be a FewShotDataset, sequence of FewShotExample, or None."
+            )
+        else:
+            for idx, ex in enumerate(few_shot_examples):
+                if not isinstance(ex, FewShotExample):
+                    raise ValueError(
+                        f"few_shot_examples[{idx}] must be a FewShotExample, "
+                        f"got {type(ex).__name__}."
+                    )
+            resolved_examples = tuple(few_shot_examples)
 
         self.name = name
         self._client = client
         self._max_retries = max_retries
         self._system_prompt = system_prompt
+        self._few_shot_examples = resolved_examples
+        self._few_shot_mode = normalized_mode
         self._include_card_context = include_card_context
         self._max_discard_cards = max_discard_cards
         self._strip_markdown_fences = strip_markdown_fences
@@ -609,6 +649,21 @@ class LLMAgent:
     def client(self) -> LLMClient:
         """Return the underlying ``LLMClient`` instance."""
         return self._client
+
+    @property
+    def system_prompt(self) -> str:
+        """Return the configured system prompt."""
+        return self._system_prompt
+
+    @property
+    def few_shot_examples(self) -> tuple[FewShotExample, ...]:
+        """Return the configured few-shot examples tuple."""
+        return self._few_shot_examples
+
+    @property
+    def few_shot_mode(self) -> str:
+        """Return the configured few-shot selection mode (``static`` or ``phase``)."""
+        return self._few_shot_mode
 
     @property
     def traces(self) -> tuple[DecisionTrace, ...]:
@@ -639,15 +694,26 @@ class LLMAgent:
         prompt_text: str,
         response_schema: dict[str, Any],
         legal_numbers: set[int],
+        *,
+        few_shot_messages: Sequence[dict[str, str]] | None = None,
     ) -> tuple[DecisionAttempt, ValidationResult | None]:
         started = time.perf_counter()
         try:
-            response = self._client.generate(
-                prompt_text,
-                response_schema=response_schema,
-                system_prompt=self._system_prompt,
-                schema_name=DECISION_SCHEMA_NAME,
-            )
+            if few_shot_messages:
+                response = self._client.generate(
+                    prompt_text,
+                    response_schema=response_schema,
+                    system_prompt=self._system_prompt,
+                    schema_name=DECISION_SCHEMA_NAME,
+                    few_shot_messages=few_shot_messages,
+                )
+            else:
+                response = self._client.generate(
+                    prompt_text,
+                    response_schema=response_schema,
+                    system_prompt=self._system_prompt,
+                    schema_name=DECISION_SCHEMA_NAME,
+                )
         except LLMClientError as exc:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             return (
@@ -728,6 +794,20 @@ class LLMAgent:
         legal_number_set = set(legal_numbers)
         schema = build_decision_schema(legal_numbers)
 
+        selected_examples = (
+            select_few_shot_examples(
+                self._few_shot_examples,
+                mode=self._few_shot_mode,
+                phase=prompt.phase.value,
+                pending_kind=prompt.pending_kind,
+            )
+            if self._few_shot_examples
+            else ()
+        )
+        few_shot_messages = (
+            format_few_shot_messages(selected_examples) if selected_examples else None
+        )
+
         attempts: list[DecisionAttempt] = []
         accepted_action_number: int | None = None
         accepted_reasoning: str | None = None
@@ -740,6 +820,7 @@ class LLMAgent:
                 current_prompt,
                 schema,
                 legal_number_set,
+                few_shot_messages=few_shot_messages,
             )
             attempts.append(attempt)
             if attempt.is_legal and attempt.parsed_action_number is not None:

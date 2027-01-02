@@ -89,6 +89,52 @@ ScriptedOutput = (
 )
 
 
+def validate_few_shot_messages(
+    few_shot_messages: Sequence[dict[str, str]] | None,
+) -> tuple[dict[str, str], ...]:
+    """Validate optional alternating ``user``/``assistant`` few-shot message pairs."""
+    if few_shot_messages is None:
+        return ()
+    if isinstance(few_shot_messages, (str, bytes, dict)) or not isinstance(
+        few_shot_messages, Sequence
+    ):
+        raise ValueError(
+            "few_shot_messages must be a sequence of message dicts or None, "
+            f"got {type(few_shot_messages).__name__}."
+        )
+    if len(few_shot_messages) % 2 != 0:
+        raise ValueError(
+            "few_shot_messages must contain an even number of messages "
+            f"(alternating user/assistant pairs), got {len(few_shot_messages)}."
+        )
+
+    normalized: list[dict[str, str]] = []
+    for idx, entry in enumerate(few_shot_messages):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"few_shot_messages[{idx}] must be a dict, got {type(entry).__name__}."
+            )
+        expected_role = "user" if idx % 2 == 0 else "assistant"
+        role = entry.get("role")
+        content = entry.get("content")
+        if role != expected_role:
+            raise ValueError(
+                f"few_shot_messages[{idx}] must have role {expected_role!r}, got {role!r}."
+            )
+        if not isinstance(content, str):
+            raise ValueError(
+                f"few_shot_messages[{idx}]['content'] must be a string, "
+                f"got {type(content).__name__}."
+            )
+        extra_keys = sorted(set(entry.keys()) - {"role", "content"})
+        if extra_keys:
+            raise ValueError(
+                f"few_shot_messages[{idx}] has unexpected key(s): {', '.join(extra_keys)}."
+            )
+        normalized.append({"role": role, "content": content})
+    return tuple(normalized)
+
+
 @dataclass(frozen=True, slots=True)
 class LLMCallRecord:
     """Captured request details recorded by ``MockLLMClient`` for test assertions."""
@@ -98,6 +144,7 @@ class LLMCallRecord:
     system_prompt: str | None
     response_schema: dict[str, Any]
     schema_name: str
+    few_shot_messages: tuple[dict[str, str], ...] = ()
 
 
 class LLMClient(Protocol):
@@ -110,6 +157,7 @@ class LLMClient(Protocol):
         response_schema: dict[str, Any],
         system_prompt: str | None = None,
         schema_name: str = "astro_knights_decision",
+        few_shot_messages: Sequence[dict[str, str]] | None = None,
     ) -> LLMResponse:
         """Generate a raw response constrained by ``response_schema``."""
         ...
@@ -154,7 +202,9 @@ class MockLLMClient:
         response_schema: dict[str, Any],
         system_prompt: str | None = None,
         schema_name: str = "astro_knights_decision",
+        few_shot_messages: Sequence[dict[str, str]] | None = None,
     ) -> LLMResponse:
+        validated_few_shot = validate_few_shot_messages(few_shot_messages)
         call_idx = self._call_index
         self.calls.append(
             LLMCallRecord(
@@ -163,6 +213,7 @@ class MockLLMClient:
                 system_prompt=system_prompt,
                 response_schema=response_schema,
                 schema_name=schema_name,
+                few_shot_messages=validated_few_shot,
             )
         )
 
@@ -507,11 +558,14 @@ class OpenAICompatibleLLMClient:
         response_schema: dict[str, Any],
         system_prompt: str | None = None,
         schema_name: str = "astro_knights_decision",
+        few_shot_messages: Sequence[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Construct the Chat Completions JSON request payload."""
+        validated_few_shot = validate_few_shot_messages(few_shot_messages)
         messages: list[dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
+        messages.extend(validated_few_shot)
         messages.append({"role": "user", "content": prompt})
 
         body: dict[str, Any] = {
@@ -544,6 +598,7 @@ class OpenAICompatibleLLMClient:
         response_schema: dict[str, Any],
         system_prompt: str | None = None,
         schema_name: str = "astro_knights_decision",
+        few_shot_messages: Sequence[dict[str, str]] | None = None,
     ) -> LLMResponse:
         endpoint = f"{self.base_url}/chat/completions"
         payload = self.build_request_body(
@@ -551,6 +606,7 @@ class OpenAICompatibleLLMClient:
             response_schema=response_schema,
             system_prompt=system_prompt,
             schema_name=schema_name,
+            few_shot_messages=few_shot_messages,
         )
         data = json.dumps(payload, allow_nan=False).encode("utf-8")
 

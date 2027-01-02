@@ -74,6 +74,9 @@ python scripts/run_eval.py --agent llm --base-url http://localhost:11434/v1 \
 | `--max-retries` | `int` (`>= 0`) | `2` | Maximum corrective retries per decision for `--agent llm` before falling back to a safe legal action. |
 | `--no-card-context` | flag | `False` | Disable verbatim card-text and rules RAG injection for `--agent llm` (ablation mode). |
 | `--max-discard-cards` | `int` (`>= 1`) | unset | Optional cap on discard-pile entries included in the serialized prompt. |
+| `--few-shot` | path | unset | Path to a versioned few-shot JSON dataset (e.g. `data/few_shot_v1.json`) injected as `user`/`assistant` prefix turns for `--agent llm`. |
+| `--few-shot-mode` | `static`, `phase` | `static` | Few-shot selection mode: `static` sends all examples as a fixed KV-cacheable prefix; `phase` filters by current `phase` and `pending_kind`. |
+| `--system-prompt-file` | path | unset | Path to a UTF-8 text file overriding the default system prompt for `--agent llm`. |
 | `--allow-empty-api-key` | flag | `False` | Allow an empty API key for local OpenAI-compatible endpoints (e.g. Ollama, vLLM). |
 | `--output-dir` | path | unset | Directory to write `summary.json`, `games.jsonl`, and `turns.jsonl`. |
 | `--max-steps` | `int` (`>= 0`) | `1000` | Maximum engine steps per game before marking it stalled. |
@@ -182,3 +185,24 @@ python scripts/analyze_run.py --run-dir runs/dev-gpt4o --agent llm:gpt-4o --loss
 - **Missed combo / charge timing:** Main phases ended at Full Power without activating Silas's heal (when injured and not exhausted) or Ylong's `+3` attack (with a weapon equipped), Silas exhaustion turn, and unfired legal weapon attacks left at the end of Attack Phase.
 - **Discard-order blindness & targeting:** Draw-phase `discard_played` / `discard_hand` ordering choices under the no-shuffle deck-flip rule (excluding `end_draw_phase` when checking nontrivial choices and only comparing `discard_hand` choices against cards actually discarded later in the same draw phase; tracking lower-cost-before-higher and starter-before-upgraded placements), plus boss damage dealt and Droid/Minion progression.
 - **Canonical tags (`diagnosis.json`):** `discard_order_blindness`, `over_buying_damage_vs_economy`, `missed_combo_charge_timing`, `suboptimal_targeting`, and `other`, with `turning_point_steps` (`step_index` references), free-text `notes`, and read-only heuristic `auto_signals`.
+
+## Few-Shot Tactical Trajectories (Step 3.2)
+
+`data/few_shot_v1.json` stores 10 curated, schema-validated tactical turns targeting the top Step 3.1 failure modes (early Fuel/Weapon investment over empty slots, playing hand Fuel before spending energy, Silas Full Power heal timing vs. full HP/exhaustion, Ylong-boosted and lethal Droid targeting over Boss chipping, Boss `boss_or` slot-loss evaluation, and no-shuffle `player_draw` discard ordering) with varied `action_id` indices (`1..6`) to counter Choice-#1 positional bias.
+
+Each example uses the exact `serialize_decision_prompt` user format and strict JSON assistant target (`{"action_id": <int>, "reasoning": "<str>"}`). Few-shot metadata (`few_shot_id`, `few_shot_version`, `few_shot_count`, `few_shot_mode`, `few_shot_path`, `system_prompt_id`, `system_prompt_file`) is recorded in `summary.json` `metadata` for reproducible comparisons:
+
+```bash
+# Re-run dev suite with static KV-cached few-shot prefix
+python scripts/run_eval.py --agent llm --model gemma-4-E2B_q4_0-it \
+  --base-url http://localhost:8080/v1 --allow-empty-api-key \
+  --few-shot data/few_shot_v1.json --few-shot-mode static \
+  --seed-set dev --output-dir runs/dev-few-shot-v1-static
+
+# Re-run dev suite with phase/pending-kind filtered few-shot injection
+python scripts/run_eval.py --agent llm --model gemma-4-E2B_q4_0-it \
+  --base-url http://localhost:8080/v1 --allow-empty-api-key \
+  --few-shot data/few_shot_v1.json --few-shot-mode phase \
+  --system-prompt-file path/to/system_prompt.txt \
+  --seed-set dev --output-dir runs/dev-few-shot-v1-phase
+```

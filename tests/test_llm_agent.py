@@ -24,6 +24,7 @@ from astro_knights_agent import (
     DEFAULT_SYSTEM_PROMPT,
     DecisionTrace,
     EngineAdapter,
+    FewShotExample,
     LLMAgent,
     LLMClientError,
     LLMResponse,
@@ -1186,6 +1187,157 @@ class TestLLMAgent(unittest.TestCase):
         self.assertFalse(py_agent.traces[0].fence_recovered)
         self.assertTrue(py_agent.traces[0].used_fallback)
         self.assertEqual(py_agent.telemetry_summary().fence_recovered_count, 0)
+
+    def test_openai_client_few_shot_message_ordering(self) -> None:
+        client = OpenAICompatibleLLMClient(
+            model="test-model",
+            api_key="test-key",
+        )
+        schema = build_decision_schema([1, 2])
+        few_shot = [
+            {"role": "user", "content": "example prompt 1"},
+            {"role": "assistant", "content": '{"action_id": 2, "reasoning": "ex1"}'},
+            {"role": "user", "content": "example prompt 2"},
+            {"role": "assistant", "content": '{"action_id": 1, "reasoning": "ex2"}'},
+        ]
+        body = client.build_request_body(
+            "live prompt",
+            response_schema=schema,
+            system_prompt="custom system",
+            few_shot_messages=few_shot,
+        )
+        self.assertEqual(
+            body["messages"],
+            [
+                {"role": "system", "content": "custom system"},
+                {"role": "user", "content": "example prompt 1"},
+                {"role": "assistant", "content": '{"action_id": 2, "reasoning": "ex1"}'},
+                {"role": "user", "content": "example prompt 2"},
+                {"role": "assistant", "content": '{"action_id": 1, "reasoning": "ex2"}'},
+                {"role": "user", "content": "live prompt"},
+            ],
+        )
+
+        # Without system prompt, few-shot pairs still precede the live user turn.
+        body_no_sys = client.build_request_body(
+            "live prompt",
+            response_schema=schema,
+            system_prompt=None,
+            few_shot_messages=few_shot[:2],
+        )
+        self.assertEqual(
+            body_no_sys["messages"],
+            [
+                {"role": "user", "content": "example prompt 1"},
+                {"role": "assistant", "content": '{"action_id": 2, "reasoning": "ex1"}'},
+                {"role": "user", "content": "live prompt"},
+            ],
+        )
+
+        # Wire payload via generate() preserves exact message ordering.
+        captured: dict = {}
+
+        def _fake_urlopen(req, timeout=60.0):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            resp = {
+                "model": "test-model",
+                "choices": [{"message": {"content": '{"action_id": 1, "reasoning": "ok"}'}}],
+            }
+            return _FakeHTTPResponse(json.dumps(resp).encode("utf-8"))
+
+        wire_client = OpenAICompatibleLLMClient(
+            model="test-model",
+            api_key="test-key",
+            urlopen_fn=_fake_urlopen,
+        )
+        wire_client.generate(
+            "live prompt",
+            response_schema=schema,
+            system_prompt="sys",
+            few_shot_messages=few_shot[:2],
+        )
+        self.assertEqual(
+            [m["role"] for m in captured["body"]["messages"]],
+            ["system", "user", "assistant", "user"],
+        )
+
+    def test_llm_agent_few_shot_static_phase_custom_system_and_telemetry(self) -> None:
+        state = _advance_to_player_main(seed=17)
+        legal = get_legal_actions(state)
+        ex_main = FewShotExample(
+            id="ex-main",
+            prompt="ex main prompt\n\nLegal Actions (choose 1..2):\n  1. A\n  2. B",
+            response='{"action_id": 2, "reasoning": "pick B"}',
+            action_id=2,
+            reasoning="pick B",
+            phase="player_main",
+            pending_kind=None,
+        )
+        ex_draw = FewShotExample(
+            id="ex-draw",
+            prompt="ex draw prompt\n\nLegal Actions (choose 1..2):\n  1. A\n  2. B",
+            response='{"action_id": 2, "reasoning": "discard B"}',
+            action_id=2,
+            reasoning="discard B",
+            phase="player_draw",
+            pending_kind=None,
+        )
+
+        # Static mode sends all examples on initial attempt and retry, preserving strict telemetry.
+        static_client = MockLLMClient(
+            [
+                "not json",
+                '{"action_id": 1, "reasoning": "recovered"}',
+            ]
+        )
+        static_agent = LLMAgent(
+            static_client,
+            max_retries=1,
+            system_prompt="CUSTOM SYSTEM",
+            few_shot_examples=(ex_main, ex_draw),
+            few_shot_mode="static",
+        )
+        static_agent.select_action(state, legal)
+        self.assertEqual(len(static_client.calls), 2)
+        for call in static_client.calls:
+            self.assertEqual(call.system_prompt, "CUSTOM SYSTEM")
+            self.assertEqual(len(call.few_shot_messages), 4)
+            self.assertEqual(call.few_shot_messages[0]["content"], ex_main.prompt)
+            self.assertEqual(call.few_shot_messages[2]["content"], ex_draw.prompt)
+        trace = static_agent.traces[0]
+        self.assertFalse(trace.pre_masking_legal)
+        self.assertFalse(trace.json_parse_ok)
+        self.assertEqual(trace.retry_count, 1)
+        self.assertFalse(trace.used_fallback)
+
+        # Phase mode sends only the matching player_main example.
+        phase_client = MockLLMClient(['{"action_id": 1, "reasoning": "ok"}'])
+        phase_agent = LLMAgent(
+            phase_client,
+            few_shot_examples=(ex_main, ex_draw),
+            few_shot_mode="phase",
+        )
+        phase_agent.select_action(state, legal)
+        self.assertEqual(len(phase_client.calls[0].few_shot_messages), 2)
+        self.assertEqual(phase_client.calls[0].few_shot_messages[0]["content"], ex_main.prompt)
+
+        # Phase mode with no matching examples omits few-shot prefix cleanly.
+        empty_phase_client = MockLLMClient(['{"action_id": 1, "reasoning": "ok"}'])
+        empty_phase_agent = LLMAgent(
+            empty_phase_client,
+            few_shot_examples=(ex_draw,),
+            few_shot_mode="phase",
+        )
+        empty_phase_agent.select_action(state, legal)
+        self.assertEqual(empty_phase_client.calls[0].few_shot_messages, ())
+
+        # Invalid configuration fails fast.
+        with self.assertRaises(ValueError):
+            LLMAgent(static_client, few_shot_mode="random")
+        with self.assertRaises(ValueError):
+            LLMAgent(static_client, few_shot_examples=["bad"])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            LLMAgent(static_client, system_prompt=123)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
